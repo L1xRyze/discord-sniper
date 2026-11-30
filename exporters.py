@@ -5,9 +5,13 @@ from __future__ import annotations
 import csv
 import io
 import json
-from collections.abc import Sequence
+import os
+import tempfile
+from collections.abc import Iterator, Sequence
+from contextlib import contextmanager
 from datetime import UTC, datetime
 from pathlib import Path
+from typing import IO
 
 from errors import ExportError
 from models import Candidate
@@ -80,3 +84,31 @@ def write(path: Path, content: str, *, overwrite: bool) -> None:
     except OSError as exc:
         raise ExportError(f"écriture impossible : {path} ({exc})") from exc
 
+
+@contextmanager
+def new_file(path: Path) -> Iterator[IO[str]]:
+    """Fichier écrit progressivement, qui n'apparaît qu'une fois complet.
+
+    En cas d'erreur ou d'interruption, rien ne reste ; un fichier existant n'est
+    jamais écrasé.
+    """
+    if path.exists():
+        raise ExportError(f"{path} existe déjà")
+    temporary: Path | None = None
+    try:
+        with tempfile.NamedTemporaryFile(
+            "w", encoding="utf-8", newline="", dir=path.parent,
+            prefix=f".{path.name}.", suffix=".partiel", delete=False,
+        ) as file:  # fmt: skip
+            temporary = Path(file.name)
+            yield file
+        path.open("x").close()  # réserve le nom : échoue s'il a été créé entre-temps
+        os.replace(temporary, path)
+        temporary = None
+    except FileExistsError as exc:
+        raise ExportError(f"{path} existe déjà") from exc
+    except OSError as exc:
+        raise ExportError(f"écriture impossible : {path} ({exc})") from exc
+    finally:
+        if temporary is not None:
+            temporary.unlink(missing_ok=True)

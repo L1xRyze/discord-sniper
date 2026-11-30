@@ -8,6 +8,7 @@ from __future__ import annotations
 
 import argparse
 import asyncio
+import contextlib
 import io
 import itertools
 import logging
@@ -16,14 +17,14 @@ import math
 import signal
 import sys
 import time
-from collections.abc import Callable, Coroutine, Sequence
+from collections.abc import Callable, Coroutine, Iterator, Sequence
 from dataclasses import replace
 from pathlib import Path
 
 from config import Settings, load_settings
 from discord_api import get_authorized_provider
 from errors import CandidateNotFound, ConfigError, ExportError, GenerationError, SniperError
-from exporters import FORMATS, iso, render, write
+from exporters import FORMATS, iso, new_file, render, write
 from importers import NewCandidate, load_candidates
 from models import Candidate, CheckResult, Confirmation, Status
 from monitor import Monitor
@@ -326,7 +327,8 @@ def _generate_offline(
     skip_checked = settings.search_skip_checked and not args.recheck
     generator = UsernameGenerator(seed=args.seed)
     started = time.perf_counter()
-    def usable_names():
+
+    def usable_names() -> Iterator[str]:
         produced = 0
         for raw_batch in itertools.batched(generator.generate_formats(formats), 500):
             candidates = [n for n in raw_batch if n not in ignored]
@@ -341,16 +343,9 @@ def _generate_offline(
     names = usable_names()
     count = 0
     added = 0
-    output = None
-    if args.output:
-        # Écriture progressive : les gros exports ne résident plus en RAM.
-        try:
-            output = args.output.open("x", encoding="utf-8", newline="")
-        except FileExistsError as exc:
-            raise ExportError(f"{args.output} existe déjà (--force pour l'écraser)") from exc
-        except OSError as exc:
-            raise ExportError(f"écriture impossible : {args.output} ({exc})") from exc
-    try:
+    # Écriture progressive : les gros exports ne résident plus en RAM.
+    target = new_file(args.output) if args.output else contextlib.nullcontext()
+    with target as output:
         while batch := list(itertools.islice(names, SAVE_BATCH)):
             count += len(batch)
             if output is not None:
@@ -364,9 +359,6 @@ def _generate_offline(
                     restore=False,
                 )
                 added += len(report.added)
-    finally:
-        if output is not None:
-            output.close()
     elapsed = time.perf_counter() - started
     if args.save:
         print(f"{added} pseudo(s) ajouté(s) à la file d'attente", file=sys.stderr)

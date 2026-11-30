@@ -275,3 +275,36 @@ def test_offline_format_generation_streams_to_file(cli: Cli, tmp_path: Path) -> 
     assert code == 0
     assert len(names) == len(set(names)) == 1200
     assert "1200 pseudo(s)" in err and "aucune vérification" in err
+    assert [p.name for p in tmp_path.iterdir() if "partiel" in p.name] == []
+
+    code, _out, err = cli(
+        "generate", "--formats", "3L", "--no-check", "--output", str(target)
+    )
+    assert code == 1 and "existe déjà" in err and "--force" not in err
+    assert target.read_text(encoding="utf-8").splitlines() == names
+
+
+@pytest.mark.parametrize("error", [KeyboardInterrupt(), RuntimeError("coupé")])
+def test_interrupted_export_leaves_nothing_and_can_be_rerun(
+    cli: Cli, tmp_path: Path, monkeypatch: pytest.MonkeyPatch, error: BaseException
+) -> None:
+    target = tmp_path / "tous.txt"
+    args = ("generate", "--formats", "4L", "--no-check", "--max-generated", "20000",
+            "--output", str(target))  # fmt: skip
+    real, calls = sniper.UsernameStorage.skipped_names, 0
+
+    def fail(self: object, names: list[str], *, skip_checked: bool) -> set[str]:
+        nonlocal calls
+        calls += 1
+        if calls == 25:  # des milliers de lignes sont déjà écrites
+            raise error
+        return real(self, names, skip_checked=skip_checked)  # type: ignore[arg-type]
+
+    with monkeypatch.context() as patch:
+        patch.setattr("storage.UsernameStorage.skipped_names", fail)
+        assert cli(*args)[0] == (130 if isinstance(error, KeyboardInterrupt) else 1)
+    assert calls == 25
+    assert not target.exists()
+    assert [p for p in tmp_path.iterdir() if "partiel" in p.name] == []
+    assert cli(*args)[0] == 0
+    assert len(target.read_text(encoding="utf-8").splitlines()) == 20_000

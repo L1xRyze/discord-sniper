@@ -11,7 +11,7 @@ import pytest
 
 from config import Settings, load_settings
 from errors import ConfigError, ExportError, ImportFileError
-from exporters import render, write
+from exporters import new_file, render, write
 from importers import NewCandidate, load_candidates
 from models import Candidate, Status
 
@@ -93,6 +93,17 @@ def test_export_does_not_overwrite(tmp_path: Path) -> None:
     assert path.read_text() == "b"
     with pytest.raises(ExportError):
         write(tmp_path / "absent" / "o.txt", "a", overwrite=False)
+
+
+def test_new_file_never_overwrites_a_file_created_meanwhile(tmp_path: Path) -> None:
+    path = tmp_path / "o.txt"
+    with pytest.raises(ExportError, match="existe déjà"), new_file(path) as file:
+        file.write("moi")
+        path.write_text("autre")
+    assert path.read_text() == "autre"
+    assert list(tmp_path.iterdir()) == [path]
+    with pytest.raises(ExportError), new_file(tmp_path / "absent" / "o.txt"):
+        pass
 
 
 def test_config_defaults(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
