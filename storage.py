@@ -8,7 +8,7 @@ from __future__ import annotations
 
 import sqlite3
 import time
-from collections.abc import Iterable, Iterator
+from collections.abc import Iterable, Iterator, Sequence
 from contextlib import contextmanager
 from dataclasses import dataclass, field
 from pathlib import Path
@@ -390,6 +390,18 @@ class UsernameStorage:
         known = (Status.AVAILABLE, Status.TAKEN, Status.INVALID)
         return row["archived_at"] is not None or (skip_checked and row["status"] in known)
 
+    def pending(self, category: str, now: float) -> list[str]:
+        """File d'attente : jamais vérifiés, limités, ou à réessayer ; par priorité."""
+        rows = self._all(
+            "SELECT username FROM candidates WHERE archived_at IS NULL"
+            " AND id IN (SELECT candidate_id FROM categories WHERE name = ?)"
+            " AND (status = 'RATE_LIMITED'"
+            " OR (status IN ('UNKNOWN', 'ERROR') AND next_check_at <= ?))"
+            " ORDER BY priority DESC, id",
+            (category, now),
+        )
+        return [row["username"] for row in rows]
+
     def due(self, now: float, limit: int) -> list[Candidate]:
         """Candidats à vérifier, les plus prioritaires d'abord."""
         return self._candidates(
@@ -407,7 +419,14 @@ class UsernameStorage:
         ).fetchone()
         return None if row[0] is None else float(row[0])
 
-    def _candidates(self, rows: Iterable[sqlite3.Row]) -> list[Candidate]:
+    def _candidates(self, rows: Sequence[sqlite3.Row]) -> list[Candidate]:
+        categories: dict[int, list[str]] = {}
+        query, params = "SELECT candidate_id, name FROM categories", []
+        if len(rows) <= 500:  # au-delà, lire toute la table est plus rapide
+            query += f" WHERE candidate_id IN ({', '.join('?' * len(rows))})"
+            params = [row["id"] for row in rows]
+        for entry in self._all(query + " ORDER BY name", params):
+            categories.setdefault(entry["candidate_id"], []).append(entry["name"])
         return [
             Candidate(
                 id=row["id"],
@@ -420,13 +439,7 @@ class UsernameStorage:
                 next_check_at=row["next_check_at"],
                 consecutive_errors=row["consecutive_errors"],
                 last_error=row["last_error"],
-                categories=tuple(
-                    r["name"]
-                    for r in self._all(
-                        "SELECT name FROM categories WHERE candidate_id = ? ORDER BY name",
-                        (row["id"],),
-                    )
-                ),
+                categories=tuple(categories.get(row["id"], ())),
             )
             for row in rows
         ]
@@ -601,7 +614,7 @@ class UsernameStorage:
         """
         with self._transaction():
             last = self.get_meta_float("last_request_at")
-            if last > now + interval + 60:  # horloge reculée
+            if last > now + 20 * interval + 60:  # horloge reculée, pas une file de processus
                 last = now
             slot = max(now, last + interval)
             self.set_meta("last_request_at", repr(slot))
@@ -610,6 +623,28 @@ class UsernameStorage:
     def get_meta_float(self, key: str) -> float:
         row = self._execute("SELECT value FROM meta WHERE key = ?", (key,)).fetchone()
         return float(row["value"]) if row else 0.0
+
+    def extend_pause(self, until: float) -> None:
+        """Repousse la fin de la pause ; ne la raccourcit jamais."""
+        self._execute(
+            "INSERT INTO meta (key, value) VALUES ('rate_limited_until', ?)"
+            " ON CONFLICT(key) DO UPDATE SET value = excluded.value"
+            " WHERE CAST(excluded.value AS REAL) > CAST(value AS REAL)",
+            (repr(until),),
+        )
+
+    def activity(self, now: float) -> dict[str, int]:
+        """Vérifications récentes et limites rencontrées."""
+
+        def count(sql: str, *params: object) -> int:
+            return int(self._execute(sql, params).fetchone()[0])
+
+        checked = "SELECT COUNT(*) FROM candidates WHERE last_checked_at > ?"
+        return {
+            "hour": count(checked, now - 3600),
+            "day": count(checked, now - 86400),
+            "limits": count("SELECT COUNT(*) FROM errors WHERE kind = 'RATE_LIMITED'"),
+        }
 
     def set_meta(self, key: str, value: str) -> None:
         self._execute(

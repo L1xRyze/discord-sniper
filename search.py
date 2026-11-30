@@ -7,14 +7,14 @@ ceux de CheckService. Une limite est attendue ; un refus de Discord arrête tout
 from __future__ import annotations
 
 import asyncio
-import itertools
-from collections.abc import Callable, Iterable, Iterator
+import time
+from collections.abc import Callable, Iterator
 from dataclasses import dataclass, field
 
 from importers import NewCandidate
 from models import CheckResult, Status
 from username_generator import NameFormat, UsernameGenerator
-from verification import LOCAL_LIMIT_SOURCE, CheckService
+from verification import LOCAL_LIMIT_SOURCE, LOCAL_SKIP_SOURCE, CheckService
 
 CATEGORY = "recherche"
 SOURCE = "recherche automatique"
@@ -45,6 +45,9 @@ class SearchReport:
     found: list[str] = field(default_factory=list)
     end_reason: str = "tous les formats sont épuisés"
     failed: bool = False
+    generation_seconds: float = 0.0
+    started_at: float = 0.0
+    ended_at: float = 0.0
 
     @property
     def checked(self) -> int:
@@ -52,6 +55,16 @@ class SearchReport:
 
     def count(self, status: Status) -> int:
         return self.by_status.get(status, 0)
+
+    @property
+    def generated_per_second(self) -> float:
+        """Vitesse du générateur seul, hors attente des vérifications."""
+        return self.generated / max(self.generation_seconds, 1e-9)
+
+    @property
+    def checked_per_hour(self) -> float:
+        elapsed = self.ended_at - self.started_at
+        return self.checked * 3600 / elapsed if elapsed > 0 else 0.0
 
 
 class Search:
@@ -77,14 +90,19 @@ class Search:
 
     async def run(self) -> SearchReport:
         report, options = self.report, self.options
-        for name in self._names():
+        report.started_at = self.service.clock()
+        names = self._names()
+        while True:
             await asyncio.sleep(0)  # laisse passer une demande d'arrêt
             if self.service.stop.is_set() or self._limit_reached():
                 break
+            before = time.perf_counter()
+            name = next(names, None)
+            report.generation_seconds += time.perf_counter() - before
+            if name is None:
+                break
             report.generated += 1
-            if name in options.ignored or self.storage.should_skip(
-                name, skip_checked=options.skip_checked
-            ):
+            if name in options.ignored or self._decided(name):
                 report.skipped += 1
                 continue
             self.storage.add_candidates(
@@ -96,6 +114,9 @@ class Search:
             result = await self._check(name)
             if result is None:
                 break
+            if result.source == LOCAL_SKIP_SOURCE:
+                report.skipped += 1
+                continue
             report.by_status[result.status] = report.count(result.status) + 1
             if result.status is Status.AVAILABLE:
                 report.found.append(name)
@@ -104,23 +125,21 @@ class Search:
                 break
         if self.service.stop.is_set():
             report.end_reason = "arrêt demandé"
+        report.ended_at = self.service.clock()
         return report
+
+    def _decided(self, name: str) -> bool:
+        return self.storage.should_skip(name, skip_checked=self.options.skip_checked)
 
     def _names(self) -> Iterator[str]:
         """D'abord les pseudos restés en attente, puis les nouveaux, sans doublon."""
-        fresh = self.generator.generate_formats(self.options.formats)
-        return self.generator.filter_valid(itertools.chain(self._pending(), fresh))
-
-    def _pending(self) -> Iterable[str]:
-        return [
-            c.username
-            for c in self.storage.list_candidates(category=CATEGORY)
-            if (
-                c.status is Status.RATE_LIMITED
-                or (c.status is Status.UNKNOWN and c.last_checked_at is None)
-            )
-            and any(f.accepts(c.username) for f in self.options.formats)
-        ]
+        formats = self.options.formats
+        waiting = self.storage.pending(CATEGORY, self.service.clock())
+        queue = dict.fromkeys(n for n in waiting if any(f.accepts(n) for f in formats))
+        yield from queue
+        for name in self.generator.generate_formats(formats):
+            if name not in queue:
+                yield name
 
     def _limit_reached(self) -> bool:
         options = self.options
@@ -141,9 +160,11 @@ class Search:
                 if await self.service.pause(remaining):
                     return None
                 continue
-            result = await self.service.check(name)
+            result = await self.service.check(name, skip=lambda: self._decided(name))
             if result is None:
                 return None
+            if result.source == LOCAL_SKIP_SOURCE:
+                return result
             if result.status is not Status.RATE_LIMITED:
                 self.report.requests += 1
                 return result

@@ -153,6 +153,132 @@ def test_retry_after(headers: dict[str, str], expected: float | None) -> None:
     assert discord_api.parse_retry_after(headers) == expected
 
 
+def test_retry_after_as_a_date() -> None:
+    headers = {"Retry-After": "Thu, 01 Jan 1970 00:10:00 GMT"}
+    assert discord_api.parse_retry_after(headers, now=0) == 600
+    assert discord_api.parse_retry_after(headers, now=700) is None
+
+
+# --- Délai adaptatif ---------------------------------------------------------
+
+
+def adaptive(
+    storage: UsernameStorage, outcomes: list[object], clock: Clock, **changes: object
+) -> CheckService:
+    """Service dont la pause avance l'horloge ; une issue par vérification."""
+    queue = iter(outcomes)
+    storage.add_candidates([NewCandidate("nova")], source="t", at=clock())
+    settings = Settings(min_request_interval_seconds=30, **changes)  # type: ignore[arg-type]
+    svc = CheckService(
+        storage,
+        VerificationEngine(FakeProvider(lambda _: next(queue)), 1),
+        settings,
+        clock=clock,
+    )
+
+    async def pause(seconds: float) -> bool:
+        clock.now += max(0.0, seconds)
+        return False
+
+    svc.pause = pause  # type: ignore[method-assign]
+    return svc
+
+
+TAKEN = confirmed(Status.TAKEN)
+
+
+def test_interval_starts_at_the_minimum(storage: UsernameStorage, clock: Clock) -> None:
+    assert adaptive(storage, [], clock).interval() == 30
+
+
+def test_limit_slows_down_to_the_observed_pace(storage: UsernameStorage, clock: Clock) -> None:
+    # Données réelles du 30/11/2026 : 16 succès à 30 s, puis 429 avec 2127 s.
+    svc = adaptive(storage, [*[TAKEN] * 16, *[ProviderRateLimited(2127)] * 2, TAKEN], clock)
+    for _ in range(17):
+        run(svc)
+    assert svc.interval() == 60  # deux fois plus lent
+    clock.now += svc.rate_limit_remaining()
+    run(svc)
+    assert svc.interval() == 120
+    clock.now += svc.rate_limit_remaining()
+    before = clock()
+    run(svc)
+    assert clock() - before == 0  # la pause a déjà dépassé l'espacement
+
+
+def test_slowdown_never_exceeds_the_sustained_pace(
+    storage: UsernameStorage, clock: Clock
+) -> None:
+    svc = adaptive(storage, [*[TAKEN] * 10, ProviderRateLimited(60)], clock)
+    for _ in range(11):
+        run(svc)
+    # 10 succès en 300 s, plus 60 s de pause : 36 s par requête suffisent.
+    assert svc.interval() == pytest.approx(36)
+
+
+def test_slowdown_is_bounded(storage: UsernameStorage, clock: Clock) -> None:
+    svc = adaptive(storage, [ProviderRateLimited(5)] * 8, clock, max_request_interval_seconds=200.0)
+    for _ in range(8):
+        clock.now += svc.rate_limit_remaining()
+        run(svc)
+    assert svc.interval() == 200
+
+
+def test_successes_speed_up_slowly_but_never_below_the_minimum(
+    storage: UsernameStorage, clock: Clock
+) -> None:
+    svc = adaptive(storage, [TAKEN] * 90, clock)
+    storage.set_meta("adaptive_interval", "100")
+    for _ in range(29):
+        run(svc)
+    assert svc.interval() == 100
+    run(svc)
+    assert svc.interval() == pytest.approx(95)
+    storage.set_meta("adaptive_interval", "30.5")
+    for _ in range(60):
+        run(svc)
+    assert svc.interval() == 30
+
+
+def test_errors_do_not_change_the_interval(storage: UsernameStorage, clock: Clock) -> None:
+    svc = adaptive(storage, [ProviderNetworkError("x")] * 40, clock)
+    storage.set_meta("adaptive_interval", "100")
+    for _ in range(40):
+        run(svc)
+    assert svc.interval() == 100
+
+
+def test_interval_survives_a_restart_and_applies_to_requests(
+    storage: UsernameStorage, clock: Clock
+) -> None:
+    run(adaptive(storage, [ProviderRateLimited(5)], clock))
+    clock.now += 6
+    again = adaptive(storage, [TAKEN, TAKEN], clock)
+    assert again.interval() == 60
+    before = clock()
+    run(again)
+    run(again)
+    assert clock() - before >= 60
+
+
+def test_adaptive_delay_can_be_disabled(storage: UsernameStorage, clock: Clock) -> None:
+    svc = adaptive(storage, [ProviderRateLimited(5)], clock, adaptive_delay=False)
+    run(svc)
+    assert storage.get_meta_float("adaptive_interval") == 0
+    storage.set_meta("adaptive_interval", "100")
+    assert svc.interval() == 30
+
+
+def test_next_request_in(storage: UsernameStorage, clock: Clock) -> None:
+    svc = adaptive(storage, [TAKEN], clock)
+    assert svc.next_request_in() == 0
+    storage.reserve_request_slot(clock(), 30)
+    storage.reserve_request_slot(clock(), 30)
+    assert svc.next_request_in() == 30
+    storage.extend_pause(clock() + 500)
+    assert svc.next_request_in() == 500
+
+
 # --- Limites et enregistrement ----------------------------------------------
 
 

@@ -24,6 +24,10 @@ logger = logging.getLogger(__name__)
 
 # Origine d'un RATE_LIMITED renvoyé sans envoyer de requête.
 LOCAL_LIMIT_SOURCE = "limite en cours"
+# Origine d'un UNKNOWN renvoyé sans requête : pseudo tranché pendant l'attente.
+LOCAL_SKIP_SOURCE = "déjà traité"
+SPEED_UP_AFTER = 30
+SPEED_UP_FACTOR = 0.95
 NO_PROVIDER_DETAIL ="aucune méthode de vérification officielle n'existe"
 
 
@@ -136,8 +140,27 @@ class CheckService:
     def rate_limit_remaining(self) -> float:
         return max(0.0, self.storage.get_meta_float("rate_limited_until") - self.clock())
 
-    async def check(self, username: str) -> CheckResult | None:
-        """Vérifie un candidat enregistré ; None si un arrêt est demandé avant."""
+    def interval(self) -> float:
+        """Espacement actuel, jamais inférieur au minimum configuré."""
+        base = self.settings.min_request_interval_seconds
+        if not self.settings.adaptive_delay:
+            return base
+        slowest = max(base, self.settings.max_request_interval_seconds)
+        return min(slowest, max(base, self.storage.get_meta_float("adaptive_interval")))
+
+    def next_request_in(self) -> float:
+        """Secondes avant la prochaine requête possible (pause ou créneau réservé)."""
+        slot = self.storage.get_meta_float("last_request_at") - self.clock()
+        return max(0.0, slot, self.rate_limit_remaining())
+
+    async def check(
+        self, username: str, *, skip: Callable[[], bool] | None = None
+    ) -> CheckResult | None:
+        """Vérifie un candidat enregistré ; None si un arrêt est demandé avant.
+
+        `skip` est consulté juste avant l'envoi : un autre processus a pu traiter le
+        pseudo pendant l'attente.
+        """
         invalid = self.engine.check_format(username)
         if invalid is not None:
             self._store(username, invalid)
@@ -149,9 +172,7 @@ class CheckService:
         remaining = self.rate_limit_remaining()
         if remaining > 0:
             return self._limited(remaining)
-        wait = self.storage.reserve_request_slot(
-            self.clock(), self.settings.min_request_interval_seconds
-        )
+        wait = self.storage.reserve_request_slot(self.clock(), self.interval())
         if await self.pause(wait):
             return None
         # Un autre processus a pu atteindre la limite pendant l'attente.
@@ -159,9 +180,37 @@ class CheckService:
         if remaining > 0:
             return self._limited(remaining)
 
+        if skip is not None and skip():
+            return CheckResult(Status.UNKNOWN, LOCAL_SKIP_SOURCE)
         result = await self.engine.check(username)
         self._store(username, result)
+        if self.settings.adaptive_delay:
+            self._adapt(result)
         return result
+
+    def _adapt(self, result: CheckResult) -> None:
+        """Ralentit après une limite, accélère lentement après des succès.
+
+        Le ralentissement double l'espacement, sans dépasser le rythme réellement
+        accepté : durée du cycle, pause comprise, divisée par les requêtes passées.
+        """
+        meta, now = self.storage, self.clock()
+        accepted = meta.get_meta_float("cycle_count")
+        if result.status is Status.RATE_LIMITED:
+            current = self.interval()
+            slower = current * 2
+            if accepted:
+                cycle = now - meta.get_meta_float("cycle_start") + self.rate_limit_remaining()
+                slower = min(slower, max(current, cycle / accepted))
+            meta.set_meta("adaptive_interval", repr(slower))  # plafonné par interval()
+            meta.set_meta("cycle_count", "0")
+        elif not result.status.is_failure:
+            if not accepted:
+                meta.set_meta("cycle_start", repr(now))
+            accepted += 1
+            meta.set_meta("cycle_count", repr(accepted))
+            if accepted % SPEED_UP_AFTER == 0:
+                meta.set_meta("adaptive_interval", repr(self.interval() * SPEED_UP_FACTOR))
 
     @staticmethod
     def _limited(remaining: float) -> CheckResult:
@@ -176,9 +225,9 @@ class CheckService:
         now = self.clock()
         delay = self._next_delay(username, result)
         if result.status is Status.RATE_LIMITED:
-            self.storage.set_meta("rate_limited_until", repr(now + delay))
+            self.storage.extend_pause(now + delay)
         elif result.retry_after is not None:  # accès refusé
-            self.storage.set_meta("rate_limited_until", repr(now + result.retry_after))
+            self.storage.extend_pause(now + result.retry_after)
         self.storage.apply_result(username, result, at=now, next_check_at=now + delay)
 
     def _next_delay(self, username: str, result: CheckResult) -> float:

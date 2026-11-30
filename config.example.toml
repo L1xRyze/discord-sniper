@@ -3,9 +3,12 @@ db_path = "sniper_results.db"
 log_level = "WARNING"
 log_file = ""
 
-# Utilisés seulement si une méthode de vérification officielle existe.
+# Utilisés seulement si une méthode de vérification est active.
 monitor_interval_seconds = 3600
 min_request_interval_seconds = 2
+# Après une limite, espacer davantage les requêtes, jusqu'à ce maximum.
+adaptive_delay = true
+max_request_interval_seconds = 300
 request_timeout_seconds = 15
 default_retry_after_seconds = 300
 error_backoff_base_seconds = 60

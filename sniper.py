@@ -9,11 +9,13 @@ from __future__ import annotations
 import argparse
 import asyncio
 import io
+import itertools
 import logging
 import logging.handlers
 import math
 import signal
 import sys
+import time
 from collections.abc import Callable, Coroutine, Sequence
 from dataclasses import replace
 from pathlib import Path
@@ -25,7 +27,7 @@ from exporters import FORMATS, iso, render, write
 from importers import NewCandidate, load_candidates
 from models import Candidate, CheckResult, Confirmation, Status
 from monitor import Monitor
-from search import Search, SearchOptions, SearchReport
+from search import CATEGORY, Search, SearchOptions, SearchReport
 from storage import AddReport, UsernameStorage
 from unofficial_check import MIN_INTERVAL_SECONDS, UnofficialProvider
 from username_generator import (
@@ -43,6 +45,8 @@ EXIT_OK = 0
 EXIT_ERROR = 1
 EXIT_NO_METHOD = 3
 EXIT_INTERRUPTED = 130
+MAX_OFFLINE = 5_000_000
+SAVE_BATCH = 5_000
 
 NO_METHOD_MESSAGE = (
     "Aucune vérification effectuée : Discord ne documente aucune méthode officielle.\n"
@@ -187,6 +191,12 @@ def cmd_generate(
     used = [d for d, default in args.search_defaults.items() if getattr(args, d) != default]
     if args.formats is not None:
         used = [d for d, default in args.strategy_defaults.items() if getattr(args, d) != default]
+        if args.no_check:
+            used = [d for d in used if d != "save"]
+            if args.max_checks is not None:
+                raise SniperError("--max-checks n'a pas de sens avec --no-check")
+        elif args.output:
+            raise SniperError("--output s'utilise avec --no-check")
     if used:
         names = ", ".join("--" + d.replace("_", "-") for d in used)
         relation = "incompatible avec" if args.formats is not None else "à utiliser avec"
@@ -261,14 +271,88 @@ def _use_unofficial(settings: Settings) -> tuple[Settings, AvailabilityProvider]
     )
 
 
+def _duration(seconds: float) -> str:
+    minutes, secs = divmod(math.ceil(seconds), 60)
+    hours, minutes = divmod(minutes, 60)
+    if hours:
+        return f"{hours} h {minutes:02d} min"
+    return f"{minutes} min {secs:02d} s" if minutes else f"{secs} s"
+
+
+def _clear_line() -> None:
+    if sys.stdout.isatty():
+        print("\r" + " " * 60 + "\r", end="")
+
+
+async def _countdown(service: CheckService) -> None:
+    """Temps restant avant la prochaine requête, sur une ligne mise à jour."""
+    while True:
+        remaining = service.next_request_in()
+        if remaining >= 1:
+            print(f"\rProchaine requête dans {_duration(remaining)}".ljust(60), end="", flush=True)
+        await asyncio.sleep(1)
+
+
+def _print_wait(seconds: float) -> None:
+    _clear_line()
+    at = time.strftime("%H:%M:%S", time.localtime(time.time() + seconds))
+    print(f"Pause imposée : reprise dans {_duration(seconds)}, à {at}")
+
+
 def _print_progress(name: str, result: CheckResult, report: SearchReport) -> None:
+    _clear_line()
     counts = (
         f"générés {report.generated} | vérifiés {report.checked}"
         f" | disponibles {report.count(Status.AVAILABLE)} | pris {report.count(Status.TAKEN)}"
         f" | inconnus {report.count(Status.UNKNOWN)} | erreurs {report.count(Status.ERROR)}"
+        f" | limites {report.limited}"
     )
     found = f" | derniers : {', '.join(report.found[-5:])}" if report.found else ""
     print(f"{name:<8}  {result.status:<9}  {counts}{found}")
+
+
+def _generate_offline(
+    args: argparse.Namespace,
+    settings: Settings,
+    storage: UsernameStorage,
+    formats: tuple[NameFormat, ...],
+    ignored: frozenset[str],
+) -> int:
+    """Génération massive, sans réseau : affichage, fichier ou file d'attente."""
+    wanted = settings.search_max_generated if args.max_generated is None else args.max_generated
+    space = sum(f.size for f in formats)
+    if not wanted and space > MAX_OFFLINE:
+        raise SniperError(f"{space} combinaisons : précisez --max-generated")
+    skip_checked = settings.search_skip_checked and not args.recheck
+    generator = UsernameGenerator(seed=args.seed)
+    started = time.perf_counter()
+    usable = (
+        n
+        for n in generator.generate_formats(formats)
+        if n not in ignored and not storage.should_skip(n, skip_checked=skip_checked)
+    )
+    names = list(itertools.islice(usable, wanted or None))
+    elapsed = time.perf_counter() - started
+    if args.output:
+        write(args.output, "".join(f"{n}\n" for n in names), overwrite=False)
+    if args.save:
+        added = 0
+        for batch in itertools.batched(names, SAVE_BATCH):
+            report = storage.add_candidates(
+                [NewCandidate(n, None, (CATEGORY, *args.category)) for n in batch],
+                source="génération hors ligne",
+                restore=False,
+            )
+            added += len(report.added)
+        print(f"{added} pseudo(s) ajouté(s) à la file d'attente", file=sys.stderr)
+    if not args.output and not args.save:
+        sys.stdout.write("".join(f"{n}\n" for n in names))
+    print(
+        f"{len(names)} pseudo(s) sur {space} combinaisons en {elapsed:.2f} s"
+        f" ({len(names) / max(elapsed, 1e-9):.0f}/s), aucune vérification",
+        file=sys.stderr,
+    )
+    return EXIT_OK
 
 
 def cmd_search(
@@ -284,6 +368,8 @@ def cmd_search(
     ignored = frozenset(
         normalize(c.username) for path in args.ignore_file for c in load_candidates(path)
     )
+    if args.no_check:
+        return _generate_offline(args, settings, storage, formats, ignored)
     if provider is None and settings.unofficial_check:
         settings, provider = _use_unofficial(settings)
     if provider is None:
@@ -308,32 +394,47 @@ def cmd_search(
     )
     engine = _engine(settings, provider)
     interval = settings.min_request_interval_seconds
+    print(f"File d'attente : {len(storage.pending(CATEGORY, time.time()))} pseudo(s)")
     print(
         f"Formats : {' '.join(map(str, formats))} | générations max :"
         f" {options.max_generated or 'sans limite'} | vérifications max :"
-        f" {options.max_checks or 'sans limite'} | une requête toutes les {interval:.0f} s"
+        f" {options.max_checks or 'sans limite'} | au plus une requête toutes les {interval:.0f} s"
     )
     if provider.confirmation is Confirmation.UNOFFICIAL:
         print("Vérification non officielle : un pseudo trouvé n'est ni réservé ni garanti.")
     print("Ctrl+C pour arrêter.")
 
-    async def run(stop: asyncio.Event) -> SearchReport:
-        return await Search(
-            CheckService(storage, engine, settings, stop=stop),
+    async def run(stop: asyncio.Event) -> tuple[SearchReport, float, float]:
+        service = CheckService(storage, engine, settings, stop=stop)
+        ticker = asyncio.create_task(_countdown(service)) if sys.stdout.isatty() else None
+        search = Search(
+            service,
             UsernameGenerator(seed=args.seed),
             options,
             on_result=_print_progress,
-            on_wait=lambda s: print(f"Pause imposée : reprise dans {math.ceil(s)} s"),
-        ).run()
+            on_wait=_print_wait,
+        )
+        try:
+            report = await search.run()
+        finally:
+            if ticker is not None:
+                ticker.cancel()
+        return report, service.interval(), service.rate_limit_remaining()
 
-    report, stopped = _run_async(run)
+    (report, interval, pause), stopped = _run_async(run)
+    _clear_line()
     print(
         f"\nFin : {report.end_reason}.\n"
         f"Générés {report.generated}, ignorés {report.skipped}, vérifiés {report.checked},"
         f" disponibles {report.count(Status.AVAILABLE)}, pris {report.count(Status.TAKEN)},"
         f" inconnus {report.count(Status.UNKNOWN)}, invalides {report.count(Status.INVALID)},"
-        f" erreurs {report.count(Status.ERROR)}, limites {report.limited}."
+        f" erreurs {report.count(Status.ERROR)}, limites {report.limited}.\n"
+        f"Durée {_duration(report.ended_at - report.started_at)},"
+        f" {report.checked_per_hour:.0f} vérifications/h, générateur"
+        f" {report.generated_per_second:.0f} pseudos/s, espacement actuel {interval:.0f} s."
     )
+    if pause > 0:
+        print(f"Pause en cours : reprise possible dans {_duration(pause)}.")
     if report.found:
         print(f"Trouvés : {', '.join(report.found)}")
         print("Non pris au moment du contrôle, sans garantie. Liste : sniper.py available")
@@ -537,6 +638,16 @@ def cmd_stats(
     if settings.unofficial_check:
         unofficial = "activé (check, generate --formats)"
     print(f"Mode non officiel     : {unofficial}")
+    if settings.unofficial_check:
+        interval = max(settings.min_request_interval_seconds, MIN_INTERVAL_SECONDS)
+        settings = replace(settings, min_request_interval_seconds=interval)
+    service = CheckService(storage, _engine(settings, None), settings)
+    activity = storage.activity(time.time())
+    print(f"Vérifiés (1 h / 24 h) : {activity['hour']} / {activity['day']}")
+    print(f"Limites rencontrées   : {activity['limits']}")
+    print(f"File d'attente        : {len(storage.pending(CATEGORY, time.time()))}")
+    print(f"Espacement actuel     : {service.interval():.0f} s")
+    print(f"Reprise possible dans : {_duration(service.rate_limit_remaining())}")
     return EXIT_OK
 
 
@@ -648,8 +759,15 @@ def build_parser() -> argparse.ArgumentParser:
     g.add_argument(
         "--ignore-file", type=Path, action="append", default=[], help="liste TXT/CSV à ignorer"
     )
+    g.add_argument(
+        "--no-check",
+        action="store_true",
+        help="générer sans rien vérifier ; --save ajoute à la file d'attente",
+    )
+    g.add_argument("--output", type=Path, help="fichier des pseudos (avec --no-check)")
     search_options = (
         "without_formats", "max_generated", "max_checks", "recheck", "ignore_file",
+        "no_check", "output",
     )  # fmt: skip
     p.set_defaults(search_defaults={d: p.get_default(d) for d in search_options})
 

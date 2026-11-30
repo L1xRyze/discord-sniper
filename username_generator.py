@@ -16,10 +16,19 @@ from dataclasses import dataclass
 from typing import ClassVar, Self
 
 from errors import GenerationError
-from validation import ALLOWED_CHARS, MAX_LENGTH, MIN_LENGTH, normalize, validation_error
+from validation import (
+    ALLOWED_CHARS,
+    FORBIDDEN_SUBSTRINGS,
+    MAX_LENGTH,
+    MIN_LENGTH,
+    RESERVED_NAMES,
+    normalize,
+    validation_error,
+)
 
 MAX_COUNT = 10_000
 MAX_ATTEMPTS = 200_000
+FORMAT_BLOCK = 4096
 VOWELS = "aeiouy"
 CONSONANTS = "bcdfghjklmnpqrstvwxz"
 
@@ -74,6 +83,10 @@ class NameFormat:
     @property
     def alphabet(self) -> str:
         return string.ascii_lowercase + ("" if self.letters_only else string.digits)
+
+    @property
+    def size(self) -> int:
+        return int(len(self.alphabet) ** self.length)
 
     def accepts(self, username: str) -> bool:
         return len(username) == self.length and set(username) <= set(self.alphabet)
@@ -207,15 +220,53 @@ class UsernameGenerator:
         return self._bounded(_round_robin(draws), max_count)
 
     def generate_formats(self, formats: Sequence[NameFormat]) -> Iterator[str]:
-        """Pseudos aléatoires sans doublon, en alternant les formats.
+        """Tous les pseudos des formats, une fois chacun, en ordre mélangé.
 
-        Produits à la demande ; chaque format s'arrête quand il est épuisé ou après
-        MAX_ATTEMPTS tirages.
+        Produits à la demande et sans mémoriser les précédents : la mémoire utilisée
+        ne dépend pas du nombre de pseudos. Les formats alternent.
         """
-        if not formats:
+        chosen = tuple(dict.fromkeys(formats))
+        if not chosen:
             raise GenerationError("aucun format sélectionné")
-        draws = [self._draw([f.alphabet] * f.length) for f in formats]
-        return self.filter_valid(_round_robin(draws))
+        letters = {f.length for f in chosen if f.letters_only}
+        streams = []
+        for f in chosen:
+            names = self._cover(f)
+            if not f.letters_only and f.length in letters:
+                # 3L contient déjà les pseudos de 3C qui n'ont que des lettres.
+                names = (n for n in names if not n.isalpha())
+            streams.append(names)
+        merged = streams[0] if len(streams) == 1 else _round_robin(streams)
+        return filter(self._accepts_format, merged)
+
+    def _accepts_format(self, name: str) -> bool:
+        # Longueur et alphabet sont déjà garantis par le format.
+        if name in RESERVED_NAMES or any(s in name for s in FORBIDDEN_SUBSTRINGS):
+            return False
+        return self.filters == _NO_FILTER or self.filters.accepts(name)
+
+    def _cover(self, fmt: NameFormat) -> Iterator[str]:
+        """Parcourt tout l'espace sans répétition, par un pas premier avec sa taille.
+
+        Chaque bloc est ensuite mélangé, pour que le pas ne se voie pas.
+        """
+        total, alphabet = fmt.size, fmt.alphabet
+        pairs = [a + b for a in alphabet for b in alphabet]
+        offset, step = self._random.randrange(total), 0
+        while math.gcd(step, total) != 1:
+            step = self._random.randrange(total // 4, total - total // 4)
+        start = 0
+        while start < total:
+            stop = min(start + FORMAT_BLOCK, total)
+            block = [(offset + step * i) % total for i in range(start, stop)]
+            self._random.shuffle(block)
+            for index in block:
+                name = ""
+                for _ in range(fmt.length // 2):
+                    index, position = divmod(index, len(pairs))
+                    name += pairs[position]
+                yield name + alphabet[index] if fmt.length % 2 else name
+            start = stop
 
     def filter_valid(self, candidates: Iterable[str]) -> Iterator[str]:
         """Ne garde que les pseudos conformes aux filtres, sans doublon."""
@@ -277,6 +328,9 @@ class UsernameGenerator:
                 index, position = divmod(index, len(pool))
                 chosen.append(pool[position])
             yield "".join(chosen)
+
+
+_NO_FILTER = Filters()
 
 
 def _check_length(length: int) -> None:

@@ -71,15 +71,33 @@ chiffres). Un format `C` peut donc donner un pseudo tout en lettres.
 | `--max-checks` | `search_max_checks` | 100 (`0` = sans limite) |
 | `--recheck` | `search_skip_checked = false` | pseudos déjà tranchés ignorés |
 | `--ignore-file` | | aucun |
+| `--no-check`, `--save`, `--output` | | vérification active |
+| | `adaptive_delay` | `true` |
+| | `max_request_interval_seconds` | 300 |
 
-- **Durée :** une requête toutes les 30 s, soit 120 par heure au mieux ; 100 vérifications
-  prennent environ 50 minutes. Les pseudos de 3 ou 4 caractères sont presque tous pris.
+- **Durée :** 120 vérifications par heure au mieux. Observé le 30 novembre 2026 : 16 succès
+  espacés de 30 s, puis un 429 imposant 35 minutes, soit environ 22 par heure. Les pseudos
+  de 3 ou 4 caractères sont presque tous pris.
 - **Limite 429 :** la recherche attend la durée demandée, puis réessaie le même pseudo.
   Les requêtes limitées comptent dans `--max-checks`.
+- **Délai adaptatif :** après un 429, l'espacement double sans dépasser le rythme réellement
+  accepté ; après 30 succès il baisse de 5 %, jamais sous 30 s. Il vise moins de 429. Son
+  effet sur le débit réel dépend de la limite de Discord, qui n'est pas publiée.
 - **Arrêt automatique :** refus de Discord, ou 5 échecs de suite.
-- **Reprise :** un pseudo interrompu avant sa vérification est repris au lancement suivant.
+- **Reprise :** les pseudos en attente, limités ou en erreur passent avant les nouveaux.
+- **Plusieurs recherches :** elles se partagent la même cadence et ne vont donc pas plus vite.
 - **Pseudos retirés :** ceux que vous avez enlevés avec `remove` ne sont jamais revérifiés.
 - **Résultat :** un pseudo trouvé n'est **ni réservé ni garanti**.
+
+La génération seule n'envoie aucune requête et ne demande aucune activation. Chaque format
+est parcouru en entier, sans doublon, dans un ordre mélangé :
+
+```bash
+python sniper.py generate --formats 4L --no-check --max-generated 0 --output 4L.txt
+python sniper.py generate --formats 5C --no-check --save --max-generated 500   # file d'attente
+python sniper.py generate --formats 5C                                         # la vérifier
+python sniper.py stats                                                         # progression
+```
 
 ## Installation
 

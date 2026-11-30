@@ -14,7 +14,9 @@ import asyncio
 import http.client
 import json
 import math
+import ssl
 from collections.abc import Mapping
+from functools import lru_cache
 
 from discord_api import parse_retry_after
 from errors import ProviderBlocked, ProviderError, ProviderNetworkError, ProviderRateLimited
@@ -99,9 +101,19 @@ def _retry_after(headers: Mapping[str, str], data: Mapping[str, object]) -> floa
     return max((w for w in waits if w is not None), default=None)
 
 
+@lru_cache(maxsize=1)
+def _tls_context() -> ssl.SSLContext:
+    """Contexte TLS partagé : recharger les certificats coûte environ 20 ms."""
+    return ssl.create_default_context()
+
+
 def _post(username: str, timeout: float) -> tuple[int, dict[str, str], bytes]:
-    """Une requête, sans nouvelle tentative."""
-    connection = http.client.HTTPSConnection(HOST, timeout=timeout)
+    """Une requête, sans nouvelle tentative.
+
+    Pas de connexion persistante : à une requête toutes les 30 s elle n'apporte aucun
+    débit, et une connexion périmée obligerait à renvoyer la requête.
+    """
+    connection = http.client.HTTPSConnection(HOST, timeout=timeout, context=_tls_context())
     try:
         connection.request("POST", PATH, json.dumps({"username": username}), HEADERS)
         response = connection.getresponse()

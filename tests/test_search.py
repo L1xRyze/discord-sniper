@@ -11,6 +11,7 @@ import sqlite3
 import subprocess
 import sys
 import time
+import tracemalloc
 from collections.abc import Callable
 from pathlib import Path
 
@@ -21,10 +22,12 @@ import sniper
 import unofficial_check
 from config import Settings
 from errors import GenerationError, ProviderBlocked, ProviderNetworkError, ProviderRateLimited
+from importers import NewCandidate
 from models import CheckResult, Confirmation, Status
 from search import CATEGORY, MAX_CONSECUTIVE_FAILURES, Search, SearchOptions, SearchReport
 from storage import UsernameStorage
-from username_generator import NameFormat, UsernameGenerator
+from username_generator import Filters, NameFormat, UsernameGenerator
+from validation import is_valid
 from verification import CheckService, VerificationEngine
 
 ROOT = Path(__file__).resolve().parent.parent
@@ -77,6 +80,49 @@ def test_formats_alternate_without_duplicates() -> None:
 def test_overlapping_formats_never_repeat_and_end() -> None:
     names = list(UsernameGenerator(1).generate_formats([NameFormat(2, True), NameFormat(2, False)]))
     assert len(names) == len(set(names)) == 36**2
+
+
+@pytest.mark.parametrize("seed", range(3))
+def test_the_whole_space_is_covered_exactly_once(seed: int) -> None:
+    """4L dépasse l'ancienne limite de 200 000 tirages ; seul « here » est refusé."""
+    count, unique = 0, set()
+    for name in UsernameGenerator(seed).generate_formats([L4]):
+        count += 1
+        unique.add(name)
+    assert count == len(unique) == 26**4 - 1 and "here" not in unique
+
+
+def test_letter_names_are_not_generated_twice() -> None:
+    names = list(UsernameGenerator(1).generate_formats([C3, L3, C3]))
+    assert len(names) == len(set(names)) == 36**3
+
+
+def test_order_looks_random() -> None:
+    names = list(itertools.islice(UsernameGenerator(1).generate_formats([L4]), 3000))
+    steps = {
+        sum((ord(x) - ord(y)) * 26**i for i, (x, y) in enumerate(zip(a, b, strict=True)))
+        for a, b in itertools.pairwise(names)
+    }
+    assert len(steps) > 1500  # aucun écart constant entre deux pseudos voisins
+    assert names != sorted(names)
+
+
+def test_generation_is_lazy_and_constant_in_memory() -> None:
+    tracemalloc.start()
+    names = UsernameGenerator(1).generate_formats([NameFormat(32, False)])
+    for _ in itertools.islice(names, 100_000):
+        pass
+    peak = tracemalloc.get_traced_memory()[1]
+    tracemalloc.stop()
+    assert peak < 3_000_000
+
+
+def test_fast_filter_matches_the_full_validation() -> None:
+    generator = UsernameGenerator(1)
+    names = ["here", "abcd", "everyone", "everyon1", "discord", "xdiscord", "disc0rd"]
+    assert [generator._accepts_format(n) for n in names] == [is_valid(n) for n in names]
+    strict = UsernameGenerator(1, Filters(forbidden=frozenset("a")))
+    assert all("a" not in n for n in strict.generate_formats([L3]))
 
 
 def test_no_format() -> None:
@@ -309,6 +355,99 @@ def test_stop_keeps_results_and_resumes_the_pending_name(
     assert again.calls == waiting
 
 
+def test_saved_names_form_a_queue_by_priority(storage: UsernameStorage, clock: Clock) -> None:
+    storage.add_candidates(
+        [NewCandidate(n, p, (CATEGORY,)) for n, p in (("aaa", 10), ("bbb", 90), ("ccccc", 99))],
+        source="t",
+    )
+    storage.add_candidates([NewCandidate("ddd")], source="autre origine")
+    provider = FakeProvider(taken)
+    Run(storage, provider, clock, options(max_checks=2))()
+    assert provider.calls == ["bbb", "aaa"]  # ccccc n'a pas un format demandé
+
+
+def test_queued_name_is_not_drawn_again(storage: UsernameStorage, clock: Clock) -> None:
+    storage.add_candidates([NewCandidate("ab", None, (CATEGORY,))], source="t")
+    provider = FakeProvider(lambda _: CheckResult(Status.UNKNOWN, "non concluant"))
+    formats = (NameFormat(2, True),)
+    Run(storage, provider, clock, options(formats=formats, max_checks=0, max_generated=0))()
+    assert len(provider.calls) == len(set(provider.calls)) == 26**2
+
+
+def test_failed_name_is_retried_only_when_due(storage: UsernameStorage, clock: Clock) -> None:
+    Run(storage, FakeProvider(lambda _: ProviderNetworkError("x")), clock, options(max_checks=1))()
+    failed = storage.list_candidates(status=Status.ERROR)[0].username
+    assert storage.pending(CATEGORY, clock()) == []
+    clock.now += 10_000
+    assert storage.pending(CATEGORY, clock()) == [failed]
+
+
+def test_name_decided_elsewhere_during_the_wait_is_not_sent(
+    storage: UsernameStorage, clock: Clock
+) -> None:
+    provider = FakeProvider(taken)
+    run = Run(storage, provider, clock, options(max_checks=1))
+    real, other = run.service.pause, []
+
+    async def pause(seconds: float) -> bool:
+        if not other:  # une autre recherche tranche ce pseudo pendant l'attente
+            name = storage.list_candidates(status=Status.UNKNOWN)[0].username
+            other.append(name)
+            storage.apply_result(name, confirmed(Status.TAKEN), at=clock())
+        return await real(seconds)
+
+    run.service.pause = pause  # type: ignore[method-assign]
+    report = run()
+    assert len(provider.calls) == 1 and other[0] not in provider.calls
+    assert (report.skipped, report.requests) == (1, 1)
+
+
+def test_two_searches_never_check_the_same_name(db_path: str) -> None:
+    calls: list[str] = []
+
+    async def both() -> None:
+        with UsernameStorage(db_path) as one, UsernameStorage(db_path) as two:
+            one.add_candidates(
+                [NewCandidate(f"a{i}b", None, (CATEGORY,)) for i in range(10)], source="t"
+            )
+
+            def behaviour(name: str) -> CheckResult:
+                calls.append(name)
+                return confirmed(Status.TAKEN)
+
+            def search(store: UsernameStorage) -> Search:
+                settings = Settings(min_request_interval_seconds=1)
+                service = CheckService(
+                    store, VerificationEngine(FakeProvider(behaviour), 1), settings
+                )
+
+                async def short(_seconds: float) -> bool:
+                    await asyncio.sleep(0.005)
+                    return False
+
+                service.pause = short  # type: ignore[method-assign]
+                return Search(
+                    service,
+                    UsernameGenerator(1),
+                    options(formats=(C3,), max_generated=10, max_checks=0),
+                    on_result=lambda *_: None,
+                    on_wait=lambda _: None,
+                )
+
+            await asyncio.gather(search(one).run(), search(two).run())
+
+    asyncio.run(both())
+    assert len(calls) == len(set(calls)) == 10
+
+
+def test_speed_statistics(storage: UsernameStorage, clock: Clock) -> None:
+    report = Run(storage, FakeProvider(taken), clock, options(max_checks=11))()
+    assert report.ended_at - report.started_at == 300
+    assert report.checked_per_hour == pytest.approx(132)
+    assert report.generated_per_second > 1000
+    assert SearchReport().checked_per_hour == 0
+
+
 # --- Ligne de commande ----------------------------------------------------------
 
 Cli = Callable[..., tuple[int, str, str]]
@@ -477,6 +616,103 @@ def test_refusal_gives_an_error_code(
     monkeypatch.setattr(unofficial_check, "_post", lambda *_: (403, {}, b""))
     code, out, _ = cli("generate", "--formats", "3L")
     assert code == 1 and "accès refusé" in out
+
+
+def test_offline_generation_needs_no_method(cli: Cli, answers: list[str]) -> None:
+    Path("config.toml").unlink()
+    code, out, err = cli("generate", "--formats", "3L", "4C", "--no-check", "--max-generated", "50")
+    names = out.split()
+    assert code == 0 and len(names) == len(set(names)) == 50
+    assert all(L3.accepts(n) or C4.accepts(n) for n in names)
+    assert "50 pseudo(s)" in err and "/s" in err and "aucune vérification" in err
+    assert "Aucun candidat" in cli("list")[1]
+
+    code, out, _ = cli("generate", "--formats", "3L", "--no-check", "--max-generated", "0",
+                       "--output", "tous.txt")  # fmt: skip
+    assert code == 0 and out == ""
+    assert len(Path("tous.txt").read_text(encoding="utf-8").split()) == 26**3
+    assert cli("generate", "--formats", "3L", "--no-check", "--output", "tous.txt")[0] == 1
+    assert answers == []
+
+
+def test_offline_names_feed_the_search(cli: Cli, answers: list[str]) -> None:
+    code, _, err = cli(
+        "generate", "--formats", "5C", "--no-check", "--save", "--max-generated", "8",
+        "--category", "lot",
+    )  # fmt: skip
+    assert code == 0 and "8 pseudo(s) ajouté(s)" in err and answers == []
+    queue = [line.split()[0] for line in cli("list", "--category", "lot")[1].splitlines()[1:]]
+    assert "File d'attente        : 8" in cli("stats")[1]
+    out = cli("generate", "--formats", "5C", "--max-checks", "8")[1]
+    assert "File d'attente : 8" in out and set(answers) == set(queue)
+    assert "File d'attente        : 0" in cli("stats")[1]
+
+
+def test_offline_skips_known_and_ignored_names(cli: Cli, answers: list[str]) -> None:
+    base = ("generate", "--formats", "3L", "--seed", "4")
+    cli(*base, "--max-checks", "3")
+    Path("non.txt").write_text("zzz", encoding="utf-8")
+    out = cli(*base, "--no-check", "--max-generated", "0", "--ignore-file", "non.txt")[1]
+    names = set(out.split())
+    assert not names & {*answers, "zzz"} and len(names) == 26**3 - len({*answers, "zzz"})
+    assert set(cli(*base, "--no-check", "--max-generated", "0", "--recheck")[1].split()) >= {
+        *answers
+    }
+
+
+@pytest.mark.parametrize(
+    "args",
+    [
+        ("--formats", "3L", "--no-check", "--max-checks", "3"),
+        ("--formats", "3L", "--output", "x.txt"),
+        ("--formats", "8C", "--no-check", "--max-generated", "0"),
+        ("--no-check",),
+        ("--output", "x.txt"),
+    ],
+)
+def test_bad_offline_usage(cli: Cli, answers: list[str], args: tuple[str, ...]) -> None:
+    assert cli("generate", *args)[0] == 1
+    assert answers == [] and not Path("x.txt").exists()
+
+
+def test_pause_is_announced_and_shown_in_stats(
+    cli: Cli, db_path: str, answers: list[str], monkeypatch: pytest.MonkeyPatch
+) -> None:
+    def limited(*_: object) -> tuple[int, dict[str, str], bytes]:
+        return 429, {"Retry-After": "2127"}, b""
+
+    monkeypatch.setattr(unofficial_check, "_post", limited)
+    code, out, _ = cli("generate", "--formats", "3L", "--max-checks", "1")
+    assert code == 0 and "limites 1" in out
+    assert "Pause en cours : reprise possible dans 35 min" in out
+    assert "espacement actuel 60 s" in out
+    out = cli("stats")[1]
+    assert "Limites rencontrées   : 1" in out
+    assert "Espacement actuel     : 60 s" in out
+    assert "Reprise possible dans : 35 min" in out
+    assert "Vérifiés (1 h / 24 h) : 1 / 1" in out
+
+
+@pytest.mark.parametrize(
+    ("seconds", "text"), [(0, "0 s"), (0.2, "1 s"), (61, "1 min 01 s"), (7260, "2 h 01 min")]
+)
+def test_duration(seconds: float, text: str) -> None:
+    assert sniper._duration(seconds) == text
+
+
+def test_countdown_shows_the_remaining_time(
+    storage: UsernameStorage, clock: Clock, capsys: pytest.CaptureFixture[str]
+) -> None:
+    service = CheckService(storage, VerificationEngine(None, 1), Settings(), clock=clock)
+    storage.extend_pause(clock() + 90)
+
+    async def scenario() -> None:
+        task = asyncio.create_task(sniper._countdown(service))
+        await asyncio.sleep(0.05)
+        task.cancel()
+
+    asyncio.run(scenario())
+    assert "Prochaine requête dans 1 min 30 s" in capsys.readouterr().out
 
 
 def test_ctrl_c_stops_a_real_search(tmp_path: Path) -> None:

@@ -13,7 +13,9 @@ que l'utilisateur peut activer est isolée dans `unofficial_check.py`.
 from __future__ import annotations
 
 import math
+import time
 from collections.abc import Mapping
+from email.utils import parsedate_to_datetime
 
 from models import Status
 from verification import AvailabilityProvider
@@ -46,13 +48,17 @@ def classify_http_status(status_code: int) -> Status:
     return Status.UNKNOWN
 
 
-def parse_retry_after(headers: Mapping[str, str]) -> float | None:
-    """Durée d'attente de l'en-tête documenté `Retry-After`, si elle est exploitable."""
+def parse_retry_after(headers: Mapping[str, str], now: float | None = None) -> float | None:
+    """Durée d'attente de l'en-tête `Retry-After` (secondes ou date), si exploitable."""
     raw = next((v for k, v in headers.items() if k.lower() == "retry-after"), None)
     if raw is None:
         return None
     try:
         value = float(raw)
     except ValueError:
-        return None
+        try:
+            date = parsedate_to_datetime(raw).timestamp()
+        except (ValueError, OverflowError, OSError):
+            return None
+        value = date - (time.time() if now is None else now)
     return value if math.isfinite(value) and value > 0 else None

@@ -301,3 +301,33 @@ def test_request_slots_are_shared_between_processes(db_path: str) -> None:
         assert two.reserve_request_slot(1000, 2) == 2
         assert one.reserve_request_slot(1000, 2) == 4
         assert two.reserve_request_slot(10, 2) == 2  # horloge reculée
+
+
+def test_many_processes_keep_their_distance(storage: UsernameStorage) -> None:
+    """Plusieurs réservations à l'avance ne passent pas pour une horloge reculée."""
+    waits = [storage.reserve_request_slot(1000, 300) for _ in range(10)]
+    assert waits == [300 * i for i in range(10)]
+
+
+def test_pause_is_never_shortened(storage: UsernameStorage) -> None:
+    storage.extend_pause(9.5)
+    storage.extend_pause(1000.0)
+    storage.extend_pause(200.0)
+    assert storage.get_meta_float("rate_limited_until") == 1000
+
+
+@pytest.mark.parametrize("count", [3, 600])
+def test_categories_are_read_in_bulk(storage: UsernameStorage, count: int) -> None:
+    storage.add_candidates(
+        [NewCandidate(f"nom{i}", None, ("b", f"c{i}")) for i in range(count)], source="t"
+    )
+    found = {c.username: c.categories for c in storage.list_candidates()}
+    assert found == {f"nom{i}": ("b", f"c{i}") for i in range(count)}
+
+
+def test_activity(storage: UsernameStorage) -> None:
+    add(storage, "nova", "luna", "mira")
+    storage.apply_result("nova", manual(Status.TAKEN), at=100_000)
+    storage.apply_result("luna", manual(Status.TAKEN), at=90_000)
+    storage.apply_result("mira", CheckResult(Status.RATE_LIMITED, "t", "429"), at=5)
+    assert storage.activity(100_010) == {"hour": 1, "day": 2, "limits": 1}

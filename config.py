@@ -24,6 +24,9 @@ class Settings:
     # Surveillance
     monitor_interval_seconds: float = 3600.0
     min_request_interval_seconds: float = 2.0
+    # Espacement ralenti après une limite, puis rapproché peu à peu du minimum
+    adaptive_delay: bool = True
+    max_request_interval_seconds: float = 300.0
     request_timeout_seconds: float = 15.0
     # Attente si la source limite les requêtes sans préciser de durée
     default_retry_after_seconds: float = 300.0

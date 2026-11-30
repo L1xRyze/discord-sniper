@@ -120,7 +120,8 @@ class FakeConnection:
     closed = 0
     status = 200
 
-    def __init__(self, host: str, timeout: float) -> None:
+    def __init__(self, host: str, timeout: float, context: object) -> None:
+        assert context is unofficial_check._tls_context()
         type(self).sent.append((host, timeout))
 
     def request(self, *args: object) -> None:
