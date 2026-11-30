@@ -31,6 +31,8 @@ class Settings:
     error_backoff_max_seconds: float = 21600.0
     # Au-delà, une disponibilité confirmée est considérée comme périmée
     confirmation_ttl_hours: float = 24.0
+    # Vérification non officielle d'un seul pseudo par `check` (voir README)
+    unofficial_check: bool = False
 
     def __post_init__(self) -> None:
         if not self.db_path:
@@ -48,6 +50,10 @@ class Settings:
 
 
 def _coerce(name: str, value: Any, default: Any) -> Any:
+    if isinstance(default, bool):
+        if not isinstance(value, bool):
+            raise ConfigError(f"{name} doit valoir true ou false")
+        return value
     if isinstance(default, float):
         if isinstance(value, bool) or not isinstance(value, (int, float)):
             raise ConfigError(f"{name} doit être un nombre")

@@ -25,6 +25,7 @@ from importers import NewCandidate, load_candidates
 from models import Candidate, CheckResult, Confirmation, Status
 from monitor import Monitor
 from storage import AddReport, UsernameStorage
+from unofficial_check import MIN_INTERVAL_SECONDS, UnofficialProvider
 from username_generator import (
     MAX_COUNT,
     Filters,
@@ -83,7 +84,12 @@ _length = _int_between(MIN_LENGTH, MAX_LENGTH)
 # --- Affichage --------------------------------------------------------------
 
 
-_ORIGINS = {None: "-", Confirmation.MANUAL: "manuelle", Confirmation.PROVIDER: "officielle"}
+_ORIGINS = {
+    None: "-",
+    Confirmation.MANUAL: "manuelle",
+    Confirmation.PROVIDER: "officielle",
+    Confirmation.UNOFFICIAL: "non officielle",
+}
 
 
 def _age(candidate: Candidate) -> str:
@@ -95,13 +101,13 @@ def _print_candidates(candidates: Sequence[Candidate]) -> None:
         print("Aucun candidat.")
         return
     print(
-        f"{'PSEUDO':<32}  {'STATUT':<12}  {'ORIGINE':<10}  PRIO"
+        f"{'PSEUDO':<32}  {'STATUT':<12}  {'ORIGINE':<14}  PRIO"
         f"  {'VÉRIFIÉ (UTC)':<25}  CATÉGORIES"
     )
     for c in candidates:
         origin = _ORIGINS[c.confirmed_by]
         print(
-            f"{c.username:<32}  {c.status:<12}  {origin:<10}  {c.priority:>4}"
+            f"{c.username:<32}  {c.status:<12}  {origin:<14}  {c.priority:>4}"
             f"  {_age(c):<25}  {', '.join(c.categories) or '-'}"
         )
 
@@ -242,6 +248,17 @@ def cmd_check(
 ) -> int:
     if bool(args.usernames) == args.all:
         raise SniperError("indiquez des pseudos, ou --all")
+    if provider is None and settings.unofficial_check:
+        if len(set(map(normalize, args.usernames))) != 1:
+            raise SniperError("la vérification non officielle accepte un seul pseudo à la fois")
+        # Seul endroit où la méthode non officielle est branchée.
+        provider = UnofficialProvider(settings.request_timeout_seconds)
+        interval = max(settings.min_request_interval_seconds, MIN_INTERVAL_SECONDS)
+        settings = replace(settings, min_request_interval_seconds=interval)
+        print(
+            f"Vérification non officielle, sans garantie (attente jusqu'à {interval:.0f} s).",
+            file=sys.stderr,
+        )
     engine = _engine(settings, provider)
 
     async def run(stop: asyncio.Event) -> list[tuple[str, CheckResult]]:
@@ -394,7 +411,7 @@ def cmd_export(
 
 
 def cmd_stats(
-    args: argparse.Namespace, _settings: Settings, storage: UsernameStorage, provider: Provider
+    args: argparse.Namespace, settings: Settings, storage: UsernameStorage, provider: Provider
 ) -> int:
     stats = storage.stats()
     print(f"Candidats actifs      : {stats['total']}")
@@ -406,6 +423,8 @@ def cmd_stats(
     print(f"Surveillances lancées : {stats['runs']}")
     method = provider.name if provider else "aucune méthode officielle"
     print(f"Vérification auto     : {method}")
+    unofficial = "activé (check, un pseudo)" if settings.unofficial_check else "désactivé"
+    print(f"Mode non officiel     : {unofficial}")
     return EXIT_OK
 
 

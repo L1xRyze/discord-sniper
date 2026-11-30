@@ -2,9 +2,10 @@
 
 Outil local pour générer, classer et suivre des pseudos Discord candidats.
 
-**Il ne vérifie pas automatiquement la disponibilité.** Discord ne documente
-aucune méthode pour le faire, et l'outil refuse d'en simuler une. Il n'envoie
-aucune requête réseau, ne demande aucun token et ne peut pas modifier un compte.
+**Par défaut, il ne vérifie pas la disponibilité et n'envoie aucune requête.** Discord
+ne documente aucune méthode pour le faire. Une vérification non officielle, d'un seul
+pseudo à la fois, peut être activée. L'outil ne demande aucun token et ne peut pas
+modifier un compte.
 
 ## Pourquoi pas de vérification automatique
 
@@ -15,11 +16,32 @@ Constat du 30 novembre 2026, dans les sources officielles :
 - La [ressource User](https://docs.discord.com/developers/resources/user) ne propose
   que `PATCH /users/@me`, qui **change réellement le pseudo** du compte. La première
   version de ce projet l'utilisait ; ce code est supprimé.
-- Les routes « pomelo » citées sur le web sont privées : elles ne sont pas utilisées.
+- Les routes « pomelo » citées sur le web sont privées : aucune n'est utilisée par défaut.
 - Discord [interdit l'automatisation des comptes utilisateurs](https://support.discord.com/hc/en-us/articles/115002192352-Automated-User-Accounts-Self-Bots).
 
 À la place, vous vérifiez un pseudo vous-même dans l'application Discord, puis vous
 notez le résultat avec `record`.
+
+## Vérification non officielle (désactivée par défaut)
+
+Avec `unofficial_check = true` dans `config.toml`, `check PSEUDO` interroge
+`POST /api/v9/unique-username/username-attempt-unauthed`, la route de la page
+d'inscription de Discord. Elle répondait sans compte le 30 novembre 2026. Avant d'activer :
+
+- Elle n'est **ni documentée ni prise en charge** par Discord, et peut disparaître.
+- `AVAILABLE` veut alors dire « non pris à cet instant » : Discord peut refuser le pseudo.
+- Les [conditions de Discord](https://discord.com/terms) interdisent le scraping automatisé
+  sans accord. Un usage ponctuel est une zone grise ; vous en êtes responsable.
+
+| Garde-fou | Effet |
+|---|---|
+| Un seul pseudo | Plusieurs pseudos ou `--all` sont refusés ; `monitor` n'y a pas accès |
+| Cadence | Au plus une requête toutes les 30 s, même entre plusieurs exécutions |
+| Limite (429) | Attente annoncée par Discord respectée, même après redémarrage |
+| Refus (401, 403, 404) | Plus aucune requête pendant une heure |
+| Anonymat | Ni token, ni cookie, ni proxy, ni imitation de navigateur |
+| Réponse ambiguë | `UNKNOWN` ; seuls `taken: true` et `taken: false` sont retenus |
+| Origine | Notée « non officielle » (`unofficial` dans les exports) |
 
 ## Installation
 
@@ -106,7 +128,8 @@ un format valide ne garantit pas que le pseudo soit accepté.
 
 La base `sniper_results.db` est créée dans le dossier courant. Une base de la première
 version est reprise automatiquement, avec tous les statuts remis à `UNKNOWN` : ses
-résultats n'étaient pas fiables. Copiez `config.example.toml` en `config.toml` pour
+résultats n'étaient pas fiables. Une base de la version 2.0 est convertie à la première
+ouverture, sans perte ; l'ancien code ne pourra plus l'ouvrir. Copiez `config.example.toml` en `config.toml` pour
 changer les réglages ; une clé inconnue, dont un token, est refusée.
 
 ## Architecture
@@ -121,6 +144,7 @@ changer les réglages ; une clé inconnue, dont un token, est refusée.
 | `verification.py` | Moteur de vérification et limites |
 | `monitor.py` | Surveillance, reprise, arrêt propre |
 | `discord_api.py` | Frontière avec Discord ; aucune requête |
+| `unofficial_check.py` | Vérification non officielle ; seul module réseau |
 | `importers.py`, `exporters.py` | Listes et exports |
 
 Si Discord publie une méthode officielle, il suffit de l'implémenter selon

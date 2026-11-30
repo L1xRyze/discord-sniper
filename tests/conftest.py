@@ -67,6 +67,7 @@ class FakeProvider:
 
     name = "simulée"
     documentation_url = "https://example.invalid/doc"
+    confirmation = Confirmation.PROVIDER
 
     def __init__(self, behaviour: Callable[[str], object]) -> None:
         self.behaviour = behaviour

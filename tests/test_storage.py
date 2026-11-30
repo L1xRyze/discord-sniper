@@ -199,6 +199,73 @@ def test_legacy_results_are_imported_as_unknown(db_path: str) -> None:
     conn.close()
 
 
+def make_version_1(db_path: str) -> None:
+    """Base réaliste de la version 1 : même schéma, ancienne contrainte d'origine."""
+    with UsernameStorage(db_path) as store:
+        store.add_candidates([NewCandidate("nova", 80, ("court",)), NewCandidate("luna")], source="t")
+        store.apply_result("nova", manual(Status.TAKEN), at=5)
+        store.apply_result("luna", ERROR, at=6)
+    conn = sqlite3.connect(db_path, isolation_level=None)
+    conn.execute("PRAGMA writable_schema = ON")
+    conn.execute(
+        "UPDATE sqlite_master SET sql = replace(sql, ?, ?) WHERE name = 'candidates'",
+        ("'provider', 'manual', 'unofficial'", "'provider', 'manual'"),
+    )
+    conn.execute("PRAGMA user_version = 1")
+    conn.close()
+
+
+def schema_of(db_path: str) -> list[tuple[str, str]]:
+    conn = sqlite3.connect(db_path)
+    rows = conn.execute(
+        "SELECT name, sql FROM sqlite_master WHERE sql IS NOT NULL ORDER BY name"
+    ).fetchall()
+    conn.close()
+    return rows
+
+
+def test_version_1_is_upgraded_without_loss(db_path: str, tmp_path: Path) -> None:
+    make_version_1(db_path)
+    unofficial = CheckResult(Status.AVAILABLE, "x", confirmed_by=Confirmation.UNOFFICIAL)
+    conn = sqlite3.connect(db_path)
+    with pytest.raises(sqlite3.IntegrityError):
+        conn.execute("UPDATE candidates SET status='AVAILABLE', confirmed_by='unofficial'")
+    conn.close()
+
+    with UsernameStorage(db_path) as store:
+        nova = store.get("nova")
+        assert (nova.status, nova.priority, nova.categories) == (Status.TAKEN, 80, ("court",))
+        assert len(store.history("nova")) == 2 and len(store.errors("luna")) == 1
+        store.apply_result("nova", unofficial, at=7)
+        assert store.get("nova").confirmed_by is Confirmation.UNOFFICIAL
+        with pytest.raises(StorageError):  # les clés étrangères restent actives
+            store._execute("INSERT INTO categories VALUES (999, 'x')")
+
+    fresh = str(tmp_path / "fresh.db")
+    UsernameStorage(fresh).close()
+    assert schema_of(db_path) == schema_of(fresh)
+    conn = sqlite3.connect(db_path)
+    assert conn.execute("PRAGMA integrity_check").fetchone() == ("ok",)
+    assert conn.execute("PRAGMA foreign_key_check").fetchall() == []
+    conn.close()
+
+
+def test_failed_upgrade_leaves_version_1_intact(db_path: str) -> None:
+    make_version_1(db_path)
+    conn = sqlite3.connect(db_path)
+    conn.execute("INSERT INTO categories VALUES (999, 'orphelin')")
+    conn.commit()
+    conn.close()
+    before = schema_of(db_path)
+    with pytest.raises(StorageError, match="migration annulée"):
+        UsernameStorage(db_path)
+    assert schema_of(db_path) == before
+    conn = sqlite3.connect(db_path)
+    assert conn.execute("PRAGMA user_version").fetchone() == (1,)
+    assert conn.execute("SELECT COUNT(*) FROM candidates").fetchone() == (2,)
+    conn.close()
+
+
 def test_unusable_databases(tmp_path: Path) -> None:
     corrupt = tmp_path / "bad.db"
     corrupt.write_bytes(b"not a database" * 100)

@@ -117,6 +117,8 @@ def test_example_config_matches_defaults() -> None:
         "confirmation_ttl_hours = -1",
         'log_level = "BAVARD"',
         'db_path = ""',
+        "unofficial_check = 1",
+        'unofficial_check = "true"',
         "cassé",
     ],
 )

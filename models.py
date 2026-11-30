@@ -31,6 +31,7 @@ class Confirmation(StrEnum):
 
     PROVIDER = "provider"
     MANUAL = "manual"
+    UNOFFICIAL = "unofficial"
 
 
 @dataclass(frozen=True, slots=True)

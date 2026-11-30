@@ -29,9 +29,11 @@ def check(provider: AvailabilityProvider | None, name: str = "nova") -> CheckRes
 # --- Garanties de sécurité -------------------------------------------------
 
 
-def test_no_source_can_reach_the_network() -> None:
-    assert SOURCES
+def test_only_the_unofficial_module_can_reach_the_network() -> None:
+    assert len(SOURCES) > 10
     for path in SOURCES:
+        if path.name == "unofficial_check.py":
+            continue
         for node in ast.walk(ast.parse(path.read_text(encoding="utf-8"))):
             names: list[str] = []
             if isinstance(node, ast.Import):

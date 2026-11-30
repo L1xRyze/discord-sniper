@@ -13,3 +13,7 @@ error_backoff_max_seconds = 21600
 
 # Durée pendant laquelle une disponibilité confirmée reste affichée.
 confirmation_ttl_hours = 24
+
+# true : `check PSEUDO` interroge une route de Discord non documentée, un seul
+# pseudo à la fois et au plus toutes les 30 s. Lire le README avant d'activer.
+unofficial_check = false

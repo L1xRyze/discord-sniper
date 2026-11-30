@@ -6,7 +6,8 @@ Constat vérifié le 2026-11-30 dans les sources officielles :
 
 Aucun endpoint documenté n'indique si un pseudo est libre. La seule opération
 officielle sur un pseudo, `PATCH /users/@me`, modifie réellement le compte : elle
-est proscrite ici. Les routes « pomelo » citées sur le web sont privées.
+est proscrite ici. Les routes « pomelo » citées sur le web sont privées ; la seule
+que l'utilisateur peut activer est isolée dans `unofficial_check.py`.
 """
 
 from __future__ import annotations

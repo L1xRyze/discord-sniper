@@ -43,6 +43,14 @@ class ProviderNetworkError(ProviderError):
     """Réseau indisponible ou délai dépassé."""
 
 
+class ProviderBlocked(ProviderError):
+    """La méthode est refusée : ne plus rien envoyer pendant `retry_after` secondes."""
+
+    def __init__(self, message: str, retry_after: float) -> None:
+        super().__init__(message)
+        self.retry_after = retry_after
+
+
 class ProviderRateLimited(ProviderError):
     """La méthode de vérification demande d'attendre."""
 

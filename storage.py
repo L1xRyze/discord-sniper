@@ -26,18 +26,19 @@ from models import (
 )
 from validation import normalize, validation_error
 
-SCHEMA_VERSION = 1
+SCHEMA_VERSION = 2
 BUSY_TIMEOUT_SECONDS = 10.0
 RUN_STALE_SECONDS = 90.0
 DEFAULT_PRIORITY = 50
 
 _STATUSES = ", ".join(f"'{s.value}'" for s in Status)
-_SCHEMA = (
+_ORIGINS = ", ".join(f"'{c.value}'" for c in Confirmation)
+_CANDIDATES = (
     f"""CREATE TABLE candidates (
         id INTEGER PRIMARY KEY,
         username TEXT NOT NULL UNIQUE,
         status TEXT NOT NULL DEFAULT 'UNKNOWN' CHECK (status IN ({_STATUSES})),
-        confirmed_by TEXT CHECK (confirmed_by IN ('provider', 'manual')),
+        confirmed_by TEXT CHECK (confirmed_by IN ({_ORIGINS})),
         priority INTEGER NOT NULL DEFAULT {DEFAULT_PRIORITY}
             CHECK (priority BETWEEN 0 AND 100),
         source TEXT NOT NULL,
@@ -51,6 +52,9 @@ _SCHEMA = (
     )""",
     "CREATE INDEX idx_candidates_due ON candidates(archived_at, next_check_at)",
     "CREATE INDEX idx_candidates_status ON candidates(status)",
+)
+_SCHEMA = (
+    *_CANDIDATES,
     """CREATE TABLE categories (
         candidate_id INTEGER NOT NULL REFERENCES candidates(id),
         name TEXT NOT NULL,
@@ -111,9 +115,14 @@ class UsernameStorage:
             raise StorageError(f"ouverture impossible de {db_path} : {exc}") from exc
         self._conn.row_factory = sqlite3.Row
         try:
-            self._execute("PRAGMA foreign_keys = ON")
+            # La migration recrée une table référencée : les clés étrangères sont
+            # contrôlées à la fin de sa transaction, puis activées.
+            self._execute("PRAGMA foreign_keys = OFF")
+            self._execute("PRAGMA legacy_alter_table = ON")
             self._enable_wal()
             self._migrate()
+            self._execute("PRAGMA legacy_alter_table = OFF")
+            self._execute("PRAGMA foreign_keys = ON")
         except BaseException:
             self._conn.close()
             raise
@@ -176,10 +185,28 @@ class UsernameStorage:
                 )
             if version == SCHEMA_VERSION:
                 return
-            for statement in _SCHEMA:
-                self._execute(statement)
-            self._import_legacy()
+            if version == 0:
+                for statement in _SCHEMA:
+                    self._execute(statement)
+                self._import_legacy()
+            else:
+                self._upgrade_candidates()
             self._execute(f"PRAGMA user_version = {SCHEMA_VERSION}")
+
+    def _upgrade_candidates(self) -> None:
+        """Version 1 vers 2 : la contrainte admet l'origine « unofficial »."""
+        self._execute("ALTER TABLE candidates RENAME TO candidates_v1")
+        self._execute("DROP INDEX idx_candidates_due")
+        self._execute("DROP INDEX idx_candidates_status")
+        for statement in _CANDIDATES:
+            self._execute(statement)
+        columns = ", ".join(r["name"] for r in self._all("PRAGMA table_info(candidates)"))
+        self._execute(
+            f"INSERT INTO candidates ({columns}) SELECT {columns} FROM candidates_v1"
+        )
+        self._execute("DROP TABLE candidates_v1")
+        if self._all("PRAGMA foreign_key_check"):
+            raise StorageError(f"base {self.db_path} : migration annulée, liens incohérents")
 
     def _import_legacy(self) -> None:
         """Reprend les pseudos de l'ancienne version, remis à UNKNOWN.
