@@ -31,8 +31,14 @@ class Settings:
     error_backoff_max_seconds: float = 21600.0
     # Au-delà, une disponibilité confirmée est considérée comme périmée
     confirmation_ttl_hours: float = 24.0
-    # Vérification non officielle d'un seul pseudo par `check` (voir README)
+    # Vérification non officielle par `check` et `generate --formats` (voir README)
     unofficial_check: bool = False
+    # Recherche automatique ; 0 = sans limite
+    search_formats: tuple[str, ...] = ("3L", "4L", "3C", "4C")
+    search_disabled_formats: tuple[str, ...] = ()
+    search_max_generated: int = 10_000
+    search_max_checks: int = 100
+    search_skip_checked: bool = True
 
     def __post_init__(self) -> None:
         if not self.db_path:
@@ -43,6 +49,9 @@ class Settings:
             value = getattr(self, field.name)
             if isinstance(value, float) and not (math.isfinite(value) and value > 0):
                 raise ConfigError(f"{field.name} doit être un nombre fini > 0")
+        for name in ("search_max_generated", "search_max_checks"):
+            if getattr(self, name) < 0:
+                raise ConfigError(f"{name} doit être >= 0 (0 = sans limite)")
         if self.monitor_interval_seconds < 60:
             raise ConfigError("monitor_interval_seconds doit être >= 60")
         if self.min_request_interval_seconds < 1:
@@ -53,6 +62,14 @@ def _coerce(name: str, value: Any, default: Any) -> Any:
     if isinstance(default, bool):
         if not isinstance(value, bool):
             raise ConfigError(f"{name} doit valoir true ou false")
+        return value
+    if isinstance(default, tuple):
+        if not isinstance(value, list) or not all(isinstance(v, str) for v in value):
+            raise ConfigError(f"{name} doit être une liste de textes")
+        return tuple(value)
+    if isinstance(default, int):
+        if isinstance(value, bool) or not isinstance(value, int):
+            raise ConfigError(f"{name} doit être un nombre entier")
         return value
     if isinstance(default, float):
         if isinstance(value, bool) or not isinstance(value, (int, float)):

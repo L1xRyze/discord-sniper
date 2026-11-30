@@ -22,7 +22,9 @@ from validation import normalize, validation_error
 
 logger = logging.getLogger(__name__)
 
-NO_PROVIDER_DETAIL = "aucune méthode de vérification officielle n'existe"
+# Origine d'un RATE_LIMITED renvoyé sans envoyer de requête.
+LOCAL_LIMIT_SOURCE = "limite en cours"
+NO_PROVIDER_DETAIL ="aucune méthode de vérification officielle n'existe"
 
 
 class AvailabilityProvider(Protocol):
@@ -165,7 +167,7 @@ class CheckService:
     def _limited(remaining: float) -> CheckResult:
         return CheckResult(
             Status.RATE_LIMITED,
-            "limite en cours",
+            LOCAL_LIMIT_SOURCE,
             f"nouvelle requête possible dans {math.ceil(remaining)} s",
             retry_after=remaining,
         )

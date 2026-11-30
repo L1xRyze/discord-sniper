@@ -14,6 +14,14 @@ error_backoff_max_seconds = 21600
 # Durée pendant laquelle une disponibilité confirmée reste affichée.
 confirmation_ttl_hours = 24
 
-# true : `check PSEUDO` interroge une route de Discord non documentée, un seul
-# pseudo à la fois et au plus toutes les 30 s. Lire le README avant d'activer.
+# true : `check PSEUDO` et `generate --formats` interrogent une route de Discord non
+# documentée, au plus toutes les 30 s. Lire le README avant d'activer.
 unofficial_check = false
+
+# Recherche automatique (generate --formats). Limites : 0 = sans limite.
+search_formats = ["3L", "4L", "3C", "4C"]
+search_disabled_formats = []
+search_max_generated = 10000
+search_max_checks = 100
+# Ne pas revérifier un pseudo déjà disponible, pris ou invalide dans la base.
+search_skip_checked = true

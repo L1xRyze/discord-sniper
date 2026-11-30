@@ -13,7 +13,7 @@ import re
 import string
 from collections.abc import Iterable, Iterator, Sequence
 from dataclasses import dataclass
-from typing import ClassVar
+from typing import ClassVar, Self
 
 from errors import GenerationError
 from validation import ALLOWED_CHARS, MAX_LENGTH, MIN_LENGTH, normalize, validation_error
@@ -49,6 +49,34 @@ class Filters:
             and not chars & self.forbidden
             and validation_error(username) is None
         )
+
+
+@dataclass(frozen=True, slots=True)
+class NameFormat:
+    """Longueur exacte et alphabet : `3L` (lettres), `4C` (lettres et chiffres)."""
+
+    length: int
+    letters_only: bool
+
+    @classmethod
+    def parse(cls, raw: str) -> Self:
+        match = re.fullmatch(r"([0-9]{1,2})([LC])", raw.strip().upper())
+        if match is None or not MIN_LENGTH <= int(match[1]) <= MAX_LENGTH:
+            raise GenerationError(
+                f"format inconnu : {raw!r} (longueur {MIN_LENGTH}-{MAX_LENGTH} suivie de L"
+                " ou C, par exemple 3L ou 4C)"
+            )
+        return cls(int(match[1]), match[2] == "L")
+
+    def __str__(self) -> str:
+        return f"{self.length}{'L' if self.letters_only else 'C'}"
+
+    @property
+    def alphabet(self) -> str:
+        return string.ascii_lowercase + ("" if self.letters_only else string.digits)
+
+    def accepts(self, username: str) -> bool:
+        return len(username) == self.length and set(username) <= set(self.alphabet)
 
 
 @dataclass(frozen=True, slots=True)
@@ -177,6 +205,17 @@ class UsernameGenerator:
             raise GenerationError("aucun motif fourni")
         draws = [self._draw(self._parse_pattern(p)) for p in patterns]
         return self._bounded(_round_robin(draws), max_count)
+
+    def generate_formats(self, formats: Sequence[NameFormat]) -> Iterator[str]:
+        """Pseudos aléatoires sans doublon, en alternant les formats.
+
+        Produits à la demande ; chaque format s'arrête quand il est épuisé ou après
+        MAX_ATTEMPTS tirages.
+        """
+        if not formats:
+            raise GenerationError("aucun format sélectionné")
+        draws = [self._draw([f.alphabet] * f.length) for f in formats]
+        return self.filter_valid(_round_robin(draws))
 
     def filter_valid(self, candidates: Iterable[str]) -> Iterator[str]:
         """Ne garde que les pseudos conformes aux filtres, sans doublon."""

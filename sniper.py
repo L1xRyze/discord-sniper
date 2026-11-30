@@ -11,6 +11,7 @@ import asyncio
 import io
 import logging
 import logging.handlers
+import math
 import signal
 import sys
 from collections.abc import Callable, Coroutine, Sequence
@@ -24,11 +25,13 @@ from exporters import FORMATS, iso, render, write
 from importers import NewCandidate, load_candidates
 from models import Candidate, CheckResult, Confirmation, Status
 from monitor import Monitor
+from search import Search, SearchOptions, SearchReport
 from storage import AddReport, UsernameStorage
 from unofficial_check import MIN_INTERVAL_SECONDS, UnofficialProvider
 from username_generator import (
     MAX_COUNT,
     Filters,
+    NameFormat,
     Preferences,
     UsernameGenerator,
     rank,
@@ -77,6 +80,7 @@ def _status(raw: str) -> Status:
 
 
 _positive = _int_between(1, 1_000_000)
+_limit = _int_between(0, 1_000_000)
 _priority = _int_between(0, 100)
 _length = _int_between(MIN_LENGTH, MAX_LENGTH)
 
@@ -178,9 +182,18 @@ def cmd_list(
 
 
 def cmd_generate(
-    args: argparse.Namespace, _settings: Settings, storage: UsernameStorage, _p: Provider
+    args: argparse.Namespace, settings: Settings, storage: UsernameStorage, provider: Provider
 ) -> int:
-    allowed = frozenset(args.allow_chars) if args.allow_chars else ALLOWED_CHARS
+    used = [d for d, default in args.search_defaults.items() if getattr(args, d) != default]
+    if args.formats is not None:
+        used = [d for d, default in args.strategy_defaults.items() if getattr(args, d) != default]
+    if used:
+        names = ", ".join("--" + d.replace("_", "-") for d in used)
+        relation = "incompatible avec" if args.formats is not None else "à utiliser avec"
+        raise SniperError(f"{names} : {relation} --formats")
+    if args.formats is not None:
+        return cmd_search(args, settings, storage, provider)
+    allowed =frozenset(args.allow_chars) if args.allow_chars else ALLOWED_CHARS
     forbidden = frozenset(args.forbid_chars)
     if args.no_digits:
         forbidden |= frozenset("0123456789")
@@ -239,6 +252,97 @@ def _generate(generator: UsernameGenerator, args: argparse.Namespace, limit: int
     return list(names)
 
 
+def _use_unofficial(settings: Settings) -> tuple[Settings, AvailabilityProvider]:
+    """Méthode non officielle et sa cadence : seul endroit où elle est branchée."""
+    interval = max(settings.min_request_interval_seconds, MIN_INTERVAL_SECONDS)
+    return (
+        replace(settings, min_request_interval_seconds=interval),
+        UnofficialProvider(settings.request_timeout_seconds),
+    )
+
+
+def _print_progress(name: str, result: CheckResult, report: SearchReport) -> None:
+    counts = (
+        f"générés {report.generated} | vérifiés {report.checked}"
+        f" | disponibles {report.count(Status.AVAILABLE)} | pris {report.count(Status.TAKEN)}"
+        f" | inconnus {report.count(Status.UNKNOWN)} | erreurs {report.count(Status.ERROR)}"
+    )
+    found = f" | derniers : {', '.join(report.found[-5:])}" if report.found else ""
+    print(f"{name:<8}  {result.status:<9}  {counts}{found}")
+
+
+def cmd_search(
+    args: argparse.Namespace, settings: Settings, storage: UsernameStorage, provider: Provider
+) -> int:
+    disabled = {NameFormat.parse(f) for f in settings.search_disabled_formats}
+    if args.without_formats is not None:
+        disabled = {NameFormat.parse(f) for f in args.without_formats}
+    wanted = map(NameFormat.parse, args.formats or settings.search_formats)
+    formats = tuple(dict.fromkeys(f for f in wanted if f not in disabled))
+    if not formats:
+        raise SniperError("tous les formats sélectionnés sont désactivés")
+    ignored = frozenset(
+        normalize(c.username) for path in args.ignore_file for c in load_candidates(path)
+    )
+    if provider is None and settings.unofficial_check:
+        settings, provider = _use_unofficial(settings)
+    if provider is None:
+        print(
+            "Recherche impossible : aucune méthode de vérification n'est activée.\n"
+            "Pour la méthode non officielle, lisez le README puis mettez"
+            " unofficial_check = true dans config.toml.",
+            file=sys.stderr,
+        )
+        return EXIT_NO_METHOD
+
+    def limit(value: int | None, default: int) -> int:
+        return default if value is None else value
+
+    options = SearchOptions(
+        formats=formats,
+        max_generated=limit(args.max_generated, settings.search_max_generated),
+        max_checks=limit(args.max_checks, settings.search_max_checks),
+        skip_checked=settings.search_skip_checked and not args.recheck,
+        ignored=ignored,
+        categories=tuple(args.category),
+    )
+    engine = _engine(settings, provider)
+    interval = settings.min_request_interval_seconds
+    print(
+        f"Formats : {' '.join(map(str, formats))} | générations max :"
+        f" {options.max_generated or 'sans limite'} | vérifications max :"
+        f" {options.max_checks or 'sans limite'} | une requête toutes les {interval:.0f} s"
+    )
+    if provider.confirmation is Confirmation.UNOFFICIAL:
+        print("Vérification non officielle : un pseudo trouvé n'est ni réservé ni garanti.")
+    print("Ctrl+C pour arrêter.")
+
+    async def run(stop: asyncio.Event) -> SearchReport:
+        return await Search(
+            CheckService(storage, engine, settings, stop=stop),
+            UsernameGenerator(seed=args.seed),
+            options,
+            on_result=_print_progress,
+            on_wait=lambda s: print(f"Pause imposée : reprise dans {math.ceil(s)} s"),
+        ).run()
+
+    report, stopped = _run_async(run)
+    print(
+        f"\nFin : {report.end_reason}.\n"
+        f"Générés {report.generated}, ignorés {report.skipped}, vérifiés {report.checked},"
+        f" disponibles {report.count(Status.AVAILABLE)}, pris {report.count(Status.TAKEN)},"
+        f" inconnus {report.count(Status.UNKNOWN)}, invalides {report.count(Status.INVALID)},"
+        f" erreurs {report.count(Status.ERROR)}, limites {report.limited}."
+    )
+    if report.found:
+        print(f"Trouvés : {', '.join(report.found)}")
+        print("Non pris au moment du contrôle, sans garantie. Liste : sniper.py available")
+    if stopped:
+        print("Arrêt propre, résultats enregistrés.")
+        return EXIT_INTERRUPTED
+    return EXIT_ERROR if report.failed else EXIT_OK
+
+
 def _engine(settings: Settings, provider: Provider) -> VerificationEngine:
     return VerificationEngine(provider, settings.request_timeout_seconds)
 
@@ -251,12 +355,10 @@ def cmd_check(
     if provider is None and settings.unofficial_check:
         if len(set(map(normalize, args.usernames))) != 1:
             raise SniperError("la vérification non officielle accepte un seul pseudo à la fois")
-        # Seul endroit où la méthode non officielle est branchée.
-        provider = UnofficialProvider(settings.request_timeout_seconds)
-        interval = max(settings.min_request_interval_seconds, MIN_INTERVAL_SECONDS)
-        settings = replace(settings, min_request_interval_seconds=interval)
+        settings, provider = _use_unofficial(settings)
         print(
-            f"Vérification non officielle, sans garantie (attente jusqu'à {interval:.0f} s).",
+            "Vérification non officielle, sans garantie (attente jusqu'à"
+            f" {settings.min_request_interval_seconds:.0f} s).",
             file=sys.stderr,
         )
     engine = _engine(settings, provider)
@@ -376,13 +478,18 @@ def cmd_available(
     args: argparse.Namespace, settings: Settings, storage: UsernameStorage, _p: Provider
 ) -> int:
     ttl = settings.confirmation_ttl_hours * 3600
+    formats = [NameFormat.parse(f) for f in args.formats or ()]
     recent = storage.available(ttl_seconds=ttl)
     shown = (
         storage.available(ttl_seconds=ttl, include_stale=True) if args.include_stale else recent
     )
+    if formats:
+        shown = [c for c in shown if any(f.accepts(c.username) for f in formats)]
     if not shown:
-        print("Aucune disponibilité confirmée.")
+        print("Aucune disponibilité confirmée.", file=sys.stderr if args.format else sys.stdout)
         return EXIT_OK
+    if args.output or args.format:
+        return _export(shown, args)
     recent_names = {c.username for c in recent}
     for c in shown:
         origin = _ORIGINS[c.confirmed_by]
@@ -395,12 +502,15 @@ def cmd_available(
 def cmd_export(
     args: argparse.Namespace, _settings: Settings, storage: UsernameStorage, _p: Provider
 ) -> int:
+    return _export(storage.list_candidates(status=args.status, category=args.category), args)
+
+
+def _export(candidates: Sequence[Candidate], args: argparse.Namespace) -> int:
     fmt = args.format
     if fmt is None:
         fmt = args.output.suffix.lower().lstrip(".") if args.output else "csv"
         if fmt not in FORMATS:
             raise ExportError(f"précisez --format ({', '.join(FORMATS)})")
-    candidates = storage.list_candidates(status=args.status, category=args.category)
     content = render(candidates, fmt)
     if args.output is None:
         sys.stdout.write(content)
@@ -423,7 +533,9 @@ def cmd_stats(
     print(f"Surveillances lancées : {stats['runs']}")
     method = provider.name if provider else "aucune méthode officielle"
     print(f"Vérification auto     : {method}")
-    unofficial = "activé (check, un pseudo)" if settings.unofficial_check else "désactivé"
+    unofficial = "désactivé"
+    if settings.unofficial_check:
+        unofficial = "activé (check, generate --formats)"
     print(f"Mode non officiel     : {unofficial}")
     return EXIT_OK
 
@@ -480,7 +592,11 @@ def build_parser() -> argparse.ArgumentParser:
     p.add_argument("--search", help="texte contenu dans le pseudo")
     p.add_argument("--limit", type=_positive)
 
-    p = command("generate", cmd_generate, "générer et classer des pseudos")
+    p = command(
+        "generate",
+        cmd_generate,
+        "générer et classer des pseudos, ou lancer une recherche automatique (--formats)",
+    )
     p.add_argument(
         "--strategy",
         default="combinations",
@@ -508,6 +624,34 @@ def build_parser() -> argparse.ArgumentParser:
     p.add_argument("--seed", type=int, help="résultat reproductible")
     p.add_argument("--save", action="store_true", help="enregistrer comme candidats")
     p.add_argument("--category", action="append", default=[])
+    # Options qui n'ont de sens que dans l'un des deux modes.
+    strategy_options = (
+        "strategy", "count", "words", "prefix", "suffix", "separator", "pattern", "length",
+        "repeat", "min_length", "max_length", "allow_chars", "forbid_chars", "no_digits",
+        "no_separators", "prefer", "prefer_start", "save",
+    )  # fmt: skip
+    p.set_defaults(strategy_defaults={d: p.get_default(d) for d in strategy_options})
+    g = p.add_argument_group(
+        "recherche automatique", "génère, vérifie et enregistre ; limites : 0 = sans limite"
+    )
+    g.add_argument(
+        "--formats",
+        nargs="*",
+        metavar="FORMAT",
+        help="longueur + L (lettres) ou C (lettres et chiffres), ex. 3L 4C ;"
+        " sans valeur : ceux de la configuration",
+    )
+    g.add_argument("--without-formats", nargs="+", metavar="FORMAT", help="formats à désactiver")
+    g.add_argument("--max-generated", type=_limit, help="générations (défaut : configuration)")
+    g.add_argument("--max-checks", type=_limit, help="vérifications (défaut : configuration)")
+    g.add_argument("--recheck", action="store_true", help="revérifier les pseudos déjà tranchés")
+    g.add_argument(
+        "--ignore-file", type=Path, action="append", default=[], help="liste TXT/CSV à ignorer"
+    )
+    search_options = (
+        "without_formats", "max_generated", "max_checks", "recheck", "ignore_file",
+    )  # fmt: skip
+    p.set_defaults(search_defaults={d: p.get_default(d) for d in search_options})
 
     p = command("check", cmd_check, "vérifier des candidats si une méthode autorisée existe")
     p.add_argument("usernames", nargs="*", metavar="PSEUDO")
@@ -532,6 +676,10 @@ def build_parser() -> argparse.ArgumentParser:
 
     p = command("available", cmd_available, "afficher les disponibilités confirmées")
     p.add_argument("--include-stale", action="store_true", help="inclure les périmées")
+    p.add_argument("--formats", nargs="+", metavar="FORMAT", help="ex. 3L 4C")
+    p.add_argument("--output", type=Path, help="exporter dans ce fichier")
+    p.add_argument("--format", choices=FORMATS, help="format d'export")
+    p.add_argument("--force", action="store_true", help="écraser le fichier")
 
     p = command("export", cmd_export, "exporter les candidats")
     p.add_argument("--output", type=Path, help="fichier (défaut : sortie standard)")

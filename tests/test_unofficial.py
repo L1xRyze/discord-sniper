@@ -175,7 +175,7 @@ def test_network_failure_is_an_error(
 # --- Isolation ---------------------------------------------------------------
 
 
-def test_only_check_command_uses_the_method() -> None:
+def test_only_check_and_search_use_the_method() -> None:
     users = [
         path.name
         for path in ROOT.glob("*.py")
@@ -185,13 +185,17 @@ def test_only_check_command_uses_the_method() -> None:
     ]
     assert users == ["sniper.py"]
     tree = ast.parse((ROOT / "sniper.py").read_text(encoding="utf-8"))
-    functions = [
-        f.name
-        for f in tree.body
-        if isinstance(f, ast.FunctionDef)
-        and any(isinstance(n, ast.Name) and n.id == "UnofficialProvider" for n in ast.walk(f))
-    ]
-    assert functions == ["cmd_check"]
+
+    def users_of(name: str) -> set[str]:
+        return {
+            f.name
+            for f in tree.body
+            if isinstance(f, ast.FunctionDef)
+            and any(isinstance(n, ast.Name) and n.id == name for n in ast.walk(f))
+        }
+
+    assert users_of("UnofficialProvider") == {"_use_unofficial"}
+    assert users_of("_use_unofficial") == {"cmd_check", "cmd_search"}
 
 
 def test_method_cannot_claim_an_official_confirmation(monkeypatch: pytest.MonkeyPatch) -> None:

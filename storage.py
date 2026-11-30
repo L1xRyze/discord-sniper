@@ -379,6 +379,17 @@ class UsernameStorage:
             if include_stale or (c.last_checked_at is not None and c.last_checked_at >= since)
         ]
 
+    def should_skip(self, username: str, *, skip_checked: bool) -> bool:
+        """Vrai pour un pseudo retiré, ou déjà tranché si `skip_checked`."""
+        row = self._execute(
+            "SELECT status, archived_at FROM candidates WHERE username = ?",
+            (normalize(username),),
+        ).fetchone()
+        if row is None:
+            return False
+        known = (Status.AVAILABLE, Status.TAKEN, Status.INVALID)
+        return row["archived_at"] is not None or (skip_checked and row["status"] in known)
+
     def due(self, now: float, limit: int) -> list[Candidate]:
         """Candidats à vérifier, les plus prioritaires d'abord."""
         return self._candidates(

@@ -3,9 +3,9 @@
 Outil local pour générer, classer et suivre des pseudos Discord candidats.
 
 **Par défaut, il ne vérifie pas la disponibilité et n'envoie aucune requête.** Discord
-ne documente aucune méthode pour le faire. Une vérification non officielle, d'un seul
-pseudo à la fois, peut être activée. L'outil ne demande aucun token et ne peut pas
-modifier un compte.
+ne documente aucune méthode pour le faire. Une vérification non officielle, lente et
+sans garantie, peut être activée. L'outil ne demande aucun token et ne peut pas modifier
+un compte.
 
 ## Pourquoi pas de vérification automatique
 
@@ -24,24 +24,62 @@ notez le résultat avec `record`.
 
 ## Vérification non officielle (désactivée par défaut)
 
-Avec `unofficial_check = true` dans `config.toml`, `check PSEUDO` interroge
+Avec `unofficial_check = true` dans `config.toml`, `check PSEUDO` et la recherche
+automatique (`generate --formats`) interrogent
 `POST /api/v9/unique-username/username-attempt-unauthed`, la route de la page
 d'inscription de Discord. Elle répondait sans compte le 30 novembre 2026. Avant d'activer :
 
 - Elle n'est **ni documentée ni prise en charge** par Discord, et peut disparaître.
 - `AVAILABLE` veut alors dire « non pris à cet instant » : Discord peut refuser le pseudo.
 - Les [conditions de Discord](https://discord.com/terms) interdisent le scraping automatisé
-  sans accord. Un usage ponctuel est une zone grise ; vous en êtes responsable.
+  sans accord. Un usage ponctuel est une zone grise, et une recherche automatique s'en
+  éloigne davantage, même lente : vous en êtes responsable.
 
 | Garde-fou | Effet |
 |---|---|
-| Un seul pseudo | Plusieurs pseudos ou `--all` sont refusés ; `monitor` n'y a pas accès |
+| Accès limité | `check` refuse plusieurs pseudos et `--all` ; `monitor` n'y a pas accès |
 | Cadence | Au plus une requête toutes les 30 s, même entre plusieurs exécutions |
 | Limite (429) | Attente annoncée par Discord respectée, même après redémarrage |
-| Refus (401, 403, 404) | Plus aucune requête pendant une heure |
+| Refus (401, 403, 404) | Plus aucune requête pendant une heure ; la recherche s'arrête |
 | Anonymat | Ni token, ni cookie, ni proxy, ni imitation de navigateur |
 | Réponse ambiguë | `UNKNOWN` ; seuls `taken: true` et `taken: false` sont retenus |
 | Origine | Notée « non officielle » (`unofficial` dans les exports) |
+
+## Recherche automatique
+
+Elle génère des pseudos au hasard, les vérifie un par un, enregistre chaque résultat et
+continue jusqu'à une limite ou Ctrl+C. Elle demande `unofficial_check = true`.
+
+```bash
+python sniper.py generate --formats 3L 4L 3C 4C
+python sniper.py generate --formats 5C --max-checks 50
+python sniper.py generate --formats                        # formats de config.toml
+python sniper.py generate --formats 3L 4L 4C --without-formats 3L
+python sniper.py generate --formats 4C --ignore-file deja_vus.txt
+python sniper.py available --formats 4L 4C                 # consulter
+python sniper.py available --output disponibles.csv        # exporter (csv, json, txt)
+```
+
+Un format est une longueur (2 à 32) suivie de `L` (lettres a-z) ou `C` (lettres et
+chiffres). Un format `C` peut donc donner un pseudo tout en lettres.
+
+| Option | Réglage dans `config.toml` | Défaut |
+|---|---|---|
+| `--formats` | `search_formats` | `3L 4L 3C 4C` |
+| `--without-formats` | `search_disabled_formats` | aucun |
+| `--max-generated` | `search_max_generated` | 10 000 (`0` = sans limite) |
+| `--max-checks` | `search_max_checks` | 100 (`0` = sans limite) |
+| `--recheck` | `search_skip_checked = false` | pseudos déjà tranchés ignorés |
+| `--ignore-file` | | aucun |
+
+- **Durée :** une requête toutes les 30 s, soit 120 par heure au mieux ; 100 vérifications
+  prennent environ 50 minutes. Les pseudos de 3 ou 4 caractères sont presque tous pris.
+- **Limite 429 :** la recherche attend la durée demandée, puis réessaie le même pseudo.
+  Les requêtes limitées comptent dans `--max-checks`.
+- **Arrêt automatique :** refus de Discord, ou 5 échecs de suite.
+- **Reprise :** un pseudo interrompu avant sa vérification est repris au lancement suivant.
+- **Pseudos retirés :** ceux que vous avez enlevés avec `remove` ne sont jamais revérifiés.
+- **Résultat :** un pseudo trouvé n'est **ni réservé ni garanti**.
 
 ## Installation
 
@@ -74,12 +112,12 @@ python sniper.py available
 | `add` | Ajouter des pseudos, ou une liste TXT/CSV |
 | `remove` | Retirer des candidats ; l'historique est conservé |
 | `list` | Afficher les candidats (filtres : statut, catégorie, texte) |
-| `generate` | Générer et classer des pseudos |
+| `generate` | Générer et classer des pseudos ; recherche automatique avec `--formats` |
 | `check` | Valider le format, et vérifier si une méthode autorisée existe |
 | `record` | Noter une vérification faite soi-même |
 | `monitor` | Suivre des listes, et vérifier si une méthode autorisée existe |
 | `history` | Historique des statuts, ou erreurs avec `--errors` |
-| `available` | Disponibilités confirmées récentes |
+| `available` | Consulter et exporter les disponibilités confirmées récentes |
 | `export` | Exporter en CSV, JSON ou TXT |
 | `stats` | Statistiques |
 
@@ -143,6 +181,7 @@ changer les réglages ; une clé inconnue, dont un token, est refusée.
 | `storage.py` | Base SQLite |
 | `verification.py` | Moteur de vérification et limites |
 | `monitor.py` | Surveillance, reprise, arrêt propre |
+| `search.py` | Recherche automatique |
 | `discord_api.py` | Frontière avec Discord ; aucune requête |
 | `unofficial_check.py` | Vérification non officielle ; seul module réseau |
 | `importers.py`, `exporters.py` | Listes et exports |
