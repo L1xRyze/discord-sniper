@@ -1,0 +1,1 @@
+# Aucune dépendance : bibliothèque standard de Python 3.12 uniquement.

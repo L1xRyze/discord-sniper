@@ -1,0 +1,2 @@
+# Développement et tests
+pytest>=8.0,<10

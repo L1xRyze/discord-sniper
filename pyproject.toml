@@ -1,0 +1,22 @@
+[project]
+name = "discord-username-sniper"
+version = "2.0.0"
+description = "Gestion de pseudos Discord candidats, sans accès à un compte"
+requires-python = ">=3.12"
+
+[tool.pytest.ini_options]
+testpaths = ["tests"]
+pythonpath = ["."]
+addopts = "-ra --strict-markers"
+filterwarnings = ["error"]
+
+[tool.ruff]
+line-length = 100
+target-version = "py312"
+
+[tool.ruff.lint.isort]
+known-third-party = ["conftest"]
+
+[tool.mypy]
+python_version = "3.12"
+strict = true

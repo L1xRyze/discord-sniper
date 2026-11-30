@@ -1,0 +1,15 @@
+# Copier en config.toml pour modifier. Aucun token ni secret n'est utilisé.
+db_path = "sniper_results.db"
+log_level = "WARNING"
+log_file = ""
+
+# Utilisés seulement si une méthode de vérification officielle existe.
+monitor_interval_seconds = 3600
+min_request_interval_seconds = 2
+request_timeout_seconds = 15
+default_retry_after_seconds = 300
+error_backoff_base_seconds = 60
+error_backoff_max_seconds = 21600
+
+# Durée pendant laquelle une disponibilité confirmée reste affichée.
+confirmation_ttl_hours = 24
