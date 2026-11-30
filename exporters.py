@@ -79,3 +79,4 @@ def write(path: Path, content: str, *, overwrite: bool) -> None:
         raise ExportError(f"{path} existe déjà (--force pour l'écraser)") from exc
     except OSError as exc:
         raise ExportError(f"écriture impossible : {path} ({exc})") from exc
+

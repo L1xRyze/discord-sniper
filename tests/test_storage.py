@@ -331,3 +331,15 @@ def test_activity(storage: UsernameStorage) -> None:
     storage.apply_result("luna", manual(Status.TAKEN), at=90_000)
     storage.apply_result("mira", CheckResult(Status.RATE_LIMITED, "t", "429"), at=5)
     assert storage.activity(100_010) == {"hour": 1, "day": 2, "limits": 1}
+
+
+def test_skipped_names_batches_and_matches_single_lookup(storage: UsernameStorage) -> None:
+    names = [f"user{i:04d}" for i in range(1100)]
+    storage.add_candidates([NewCandidate(name) for name in names], source="test")
+    storage.apply_result(names[3], manual(Status.AVAILABLE))
+    storage.apply_result(names[777], manual(Status.TAKEN))
+    storage.remove(names[999])
+
+    skipped = storage.skipped_names(names, skip_checked=True)
+    assert skipped == {names[3], names[777], names[999]}
+    assert storage.skipped_names(names, skip_checked=False) == {names[999]}

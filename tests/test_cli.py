@@ -263,3 +263,15 @@ def test_signal_stops_a_real_process(tmp_path: Path) -> None:
         process.kill()
     assert process.returncode == 130, (out, err)
     assert "Arrêt propre" in out
+
+
+def test_offline_format_generation_streams_to_file(cli: Cli, tmp_path: Path) -> None:
+    target = tmp_path / "generated.txt"
+    code, _out, err = cli(
+        "generate", "--formats", "3L", "--no-check", "--max-generated", "1200",
+        "--seed", "42", "--output", str(target),
+    )
+    names = target.read_text(encoding="utf-8").splitlines()
+    assert code == 0
+    assert len(names) == len(set(names)) == 1200
+    assert "1200 pseudo(s)" in err and "aucune vérification" in err

@@ -390,6 +390,26 @@ class UsernameStorage:
         known = (Status.AVAILABLE, Status.TAKEN, Status.INVALID)
         return row["archived_at"] is not None or (skip_checked and row["status"] in known)
 
+    def skipped_names(self, usernames: Sequence[str], *, skip_checked: bool) -> set[str]:
+        """Retourne en une requête les noms d'un lot à ignorer."""
+        names = tuple(dict.fromkeys(normalize(name) for name in usernames if name))
+        if not names:
+            return set()
+        skipped: set[str] = set()
+        # 500 paramètres reste compatible avec les limites SQLite anciennes.
+        for start in range(0, len(names), 500):
+            batch = names[start : start + 500]
+            placeholders = ",".join("?" for _ in batch)
+            condition = "archived_at IS NOT NULL"
+            if skip_checked:
+                condition += " OR status IN ('AVAILABLE', 'TAKEN', 'INVALID')"
+            rows = self._all(
+                f"SELECT username FROM candidates WHERE username IN ({placeholders}) AND ({condition})",
+                batch,
+            )
+            skipped.update(str(row["username"]) for row in rows)
+        return skipped
+
     def pending(self, category: str, now: float) -> list[str]:
         """File d'attente : jamais vérifiés, limités, ou à réessayer ; par priorité."""
         rows = self._all(

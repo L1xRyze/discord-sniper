@@ -326,30 +326,53 @@ def _generate_offline(
     skip_checked = settings.search_skip_checked and not args.recheck
     generator = UsernameGenerator(seed=args.seed)
     started = time.perf_counter()
-    usable = (
-        n
-        for n in generator.generate_formats(formats)
-        if n not in ignored and not storage.should_skip(n, skip_checked=skip_checked)
-    )
-    names = list(itertools.islice(usable, wanted or None))
-    elapsed = time.perf_counter() - started
+    def usable_names():
+        produced = 0
+        for raw_batch in itertools.batched(generator.generate_formats(formats), 500):
+            candidates = [n for n in raw_batch if n not in ignored]
+            skipped = storage.skipped_names(candidates, skip_checked=skip_checked)
+            for name in candidates:
+                if name not in skipped:
+                    yield name
+                    produced += 1
+                    if wanted and produced >= wanted:
+                        return
+
+    names = usable_names()
+    count = 0
+    added = 0
+    output = None
     if args.output:
-        write(args.output, "".join(f"{n}\n" for n in names), overwrite=False)
+        # Écriture progressive : les gros exports ne résident plus en RAM.
+        try:
+            output = args.output.open("x", encoding="utf-8", newline="")
+        except FileExistsError as exc:
+            raise ExportError(f"{args.output} existe déjà (--force pour l'écraser)") from exc
+        except OSError as exc:
+            raise ExportError(f"écriture impossible : {args.output} ({exc})") from exc
+    try:
+        while batch := list(itertools.islice(names, SAVE_BATCH)):
+            count += len(batch)
+            if output is not None:
+                output.writelines(f"{name}\n" for name in batch)
+            elif not args.save:
+                sys.stdout.writelines(f"{name}\n" for name in batch)
+            if args.save:
+                report = storage.add_candidates(
+                    [NewCandidate(n, None, (CATEGORY, *args.category)) for n in batch],
+                    source="génération hors ligne",
+                    restore=False,
+                )
+                added += len(report.added)
+    finally:
+        if output is not None:
+            output.close()
+    elapsed = time.perf_counter() - started
     if args.save:
-        added = 0
-        for batch in itertools.batched(names, SAVE_BATCH):
-            report = storage.add_candidates(
-                [NewCandidate(n, None, (CATEGORY, *args.category)) for n in batch],
-                source="génération hors ligne",
-                restore=False,
-            )
-            added += len(report.added)
         print(f"{added} pseudo(s) ajouté(s) à la file d'attente", file=sys.stderr)
-    if not args.output and not args.save:
-        sys.stdout.write("".join(f"{n}\n" for n in names))
     print(
-        f"{len(names)} pseudo(s) sur {space} combinaisons en {elapsed:.2f} s"
-        f" ({len(names) / max(elapsed, 1e-9):.0f}/s), aucune vérification",
+        f"{count} pseudo(s) sur {space} combinaisons en {elapsed:.2f} s"
+        f" ({count / max(elapsed, 1e-9):.0f}/s), aucune vérification",
         file=sys.stderr,
     )
     return EXIT_OK
